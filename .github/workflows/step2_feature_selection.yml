@@ -1,0 +1,65 @@
+name: Step 2A - Feature Research & ML Selection
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_features:
+        description: "Final feature count (200-400)"
+        required: false
+        default: "250"
+        type: string
+      start_date:
+        description: "Research start date (YYYY-MM-DD)"
+        required: false
+        default: "2010-01-01"
+        type: string
+      corr_threshold:
+        description: "Redundancy clustering threshold (0.80-0.90)"
+        required: false
+        default: "0.85"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  select-features:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements/step2_selection.txt"
+
+      - name: Install Step 2 dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements/step2_selection.txt
+
+      - name: Run 1,425+ Feature Generation & 4-Stage Selection
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python scripts/step2_select_features.py \
+            --start-date "${{ inputs.start_date }}" \
+            --target-features "${{ inputs.target_features }}" \
+            --corr-threshold "${{ inputs.corr_threshold }}"
+
+      - name: Commit Registry & Selected Feature List
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add artifacts/feature_registry.csv artifacts/selected_features.json artifacts/selection_report.md
+          if git diff --staged --quiet; then
+            echo "No artifact changes to commit."
+          else
+            git commit -m "research: update feature registry and top ${{ inputs.target_features }} features"
+            git push
+          fi
