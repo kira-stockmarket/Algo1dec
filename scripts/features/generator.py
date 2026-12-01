@@ -17,13 +17,15 @@ def safe_div(a, b):
 
 
 def zscore(s: pd.Series, n: int) -> pd.Series:
-    m = s.rolling(n, min_periods=max(3, n // 2)).mean()
-    sd = s.rolling(n, min_periods=max(3, n // 2)).std()
+    mp = min(n, max(3, n // 2))
+    m = s.rolling(n, min_periods=mp).mean()
+    sd = s.rolling(n, min_periods=mp).std()
     return (s - m) / (sd + EPS)
 
 
 def pct_rank(s: pd.Series, n: int) -> pd.Series:
-    return s.rolling(n, min_periods=max(5, n // 2)).rank(pct=True)
+    mp = min(n, max(5, n // 2))
+    return s.rolling(n, min_periods=mp).rank(pct=True)
 
 
 def streak(cond: pd.Series) -> pd.Series:
