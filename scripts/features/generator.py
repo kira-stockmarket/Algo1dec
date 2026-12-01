@@ -177,7 +177,7 @@ def generate_all_features(
     sma_cache = {n: c.rolling(n, min_periods=max(3, n // 2)).mean() for n in [5, 8, 10, 13, 20, 30, 50, 55, 60, 90, 120, 200, 252]}
     ema_cache = {n: c.ewm(span=n, adjust=False).mean() for n in [5, 8, 10, 12, 13, 20, 26, 30, 50, 60, 90, 120, 200]}
     vol_cache = {n: log_ret1.rolling(n, min_periods=max(3, n // 2)).std() * np.sqrt(252.0) for n in [5, 10, 15, 20, 30, 60, 90, 120, 252]}
-    roc_cache = {n: c.pct_change(n) for n in ALL_W}
+    roc_cache = {n: c.pct_change(n) for n in sorted(set(ALL_W + [14]))}
     rsi_cache = {n: rsi_series(c, n) for n in [5, 7, 10, 14, 21, 30, 60]}
     vz_cache = {n: zscore(log_v, n) for n in [10, 20, 30, 60, 120]}
 
