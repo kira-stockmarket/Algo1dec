@@ -7,7 +7,7 @@ import pandas as pd
 import yfinance as yf
 
 # Paths & Config
-UNIVERSE_CSV = Path("config/ind_nifty100list 2.csv")
+UNIVERSE_CSV = Path("ind_nifty100list 2.csv")
 RAW_DIR = Path("data/raw")
 STOCKS_PARQUET = RAW_DIR / "nifty100_ohlcv.parquet"
 BENCHMARK_PARQUET = RAW_DIR / "nifty_benchmark.parquet"
