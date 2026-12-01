@@ -2,7 +2,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-UNIVERSE_CSV = Path("config/nifty100_list.csv")
+UNIVERSE_CSV = Path("ind_nifty100list 2.csv")
 RAW_DIR = Path("data/raw")
 STOCKS_DIR = RAW_DIR / "stocks"
 BENCHMARK_PARQUET = RAW_DIR / "nifty_benchmark.parquet"
