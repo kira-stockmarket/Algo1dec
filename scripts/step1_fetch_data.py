@@ -7,9 +7,9 @@ import pandas as pd
 import yfinance as yf
 
 # Paths & Config
-UNIVERSE_CSV = Path("ind_nifty100list 2.csv")
+UNIVERSE_CSV = Path("config/nifty100_list.csv")
 RAW_DIR = Path("data/raw")
-STOCKS_PARQUET = RAW_DIR / "nifty100_ohlcv.parquet"
+STOCKS_DIR = RAW_DIR / "stocks"
 BENCHMARK_PARQUET = RAW_DIR / "nifty_benchmark.parquet"
 
 BENCHMARK_TICKER = "^NSEI"  # Nifty 50 benchmark (use "^CNX100" for Nifty 100 index)
@@ -99,69 +99,101 @@ def fetch_all_stocks(symbols: list[str], start: str | None = None) -> pd.DataFra
     return pd.concat(chunks, ignore_index=True)
 
 
+def save_stock_parquet(symbol: str, df: pd.DataFrame) -> None:
+    clean = (
+        df.drop_duplicates(subset=["date"], keep="last")
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+    clean.to_parquet(STOCKS_DIR / f"{symbol}.parquet", index=False, compression="snappy")
+
+
 def update_stocks(full_refresh: bool = False) -> None:
     symbols = load_symbols(UNIVERSE_CSV)
     print(f"Loaded {len(symbols)} symbols from {UNIVERSE_CSV}")
 
-    if full_refresh or not STOCKS_PARQUET.exists():
-        print("Running full stock download (period='max')...")
-        df = fetch_all_stocks(symbols, start=None)
-        if df.empty:
-            raise RuntimeError("No stock data downloaded.")
-        df = (
-            df.drop_duplicates(subset=["symbol", "date"], keep="last")
-            .sort_values(["symbol", "date"])
-            .reset_index(drop=True)
-        )
-        df.to_parquet(STOCKS_PARQUET, index=False, compression="snappy")
+    if full_refresh:
+        to_full_fetch = symbols
+        to_incremental = []
+    else:
+        to_full_fetch = [s for s in symbols if not (STOCKS_DIR / f"{s}.parquet").exists()]
+        to_incremental = [s for s in symbols if (STOCKS_DIR / f"{s}.parquet").exists()]
+
+    # 1. Full download for missing symbols (or all symbols on --full-refresh)
+    if to_full_fetch:
+        print(f"Downloading max history for {len(to_full_fetch)} symbol(s)...")
+        full_df = fetch_all_stocks(to_full_fetch, start=None)
+        if full_df.empty:
+            raise RuntimeError("No stock data downloaded during full fetch.")
+
+        saved_count = 0
+        for symbol, group in full_df.groupby("symbol"):
+            save_stock_parquet(symbol, group)
+            saved_count += 1
         print(
-            f"Saved {len(df):,} rows to {STOCKS_PARQUET} "
-            f"({df['date'].min().date()} to {df['date'].max().date()})"
+            f"Saved {saved_count} stock files to {STOCKS_DIR}/ "
+            f"({len(full_df):,} total rows, {full_df['date'].min().date()} to {full_df['date'].max().date()})"
         )
+
+    # 2. Incremental update for existing stock files
+    if not to_incremental:
         return
 
-    existing = pd.read_parquet(STOCKS_PARQUET)
-    existing["date"] = pd.to_datetime(existing["date"]).dt.normalize()
-    last_date = existing["date"].max()
-    fetch_start = (last_date - timedelta(days=OVERLAP_DAYS)).strftime("%Y-%m-%d")
+    existing_data: dict[str, pd.DataFrame] = {}
+    last_dates = []
+    for symbol in to_incremental:
+        df_ex = pd.read_parquet(STOCKS_DIR / f"{symbol}.parquet")
+        df_ex["date"] = pd.to_datetime(df_ex["date"]).dt.normalize()
+        existing_data[symbol] = df_ex
+        if not df_ex.empty:
+            last_dates.append(df_ex["date"].max())
 
-    existing_symbols = set(existing["symbol"].unique())
-    new_symbols = [s for s in symbols if s not in existing_symbols]
+    if not last_dates:
+        return
 
-    print(f"Incremental stock update from {fetch_start} (stored latest: {last_date.date()})...")
-    recent = fetch_all_stocks(symbols, start=fetch_start)
-    if recent.empty:
+    min_last_date = min(last_dates)
+    fetch_start = (min_last_date - timedelta(days=OVERLAP_DAYS)).strftime("%Y-%m-%d")
+    print(f"Incremental update for {len(to_incremental)} symbol(s) from {fetch_start}...")
+
+    recent_df = fetch_all_stocks(to_incremental, start=fetch_start)
+    if recent_df.empty:
         print("No new stock rows returned.")
         return
 
-    # Detect corporate actions (splits/bonuses/dividends) that shifted adjusted close
-    overlap = existing.merge(
-        recent[["date", "symbol", "close"]],
-        on=["date", "symbol"],
-        suffixes=("_old", "_new"),
-    )
+    recent_by_symbol = {sym: grp for sym, grp in recent_df.groupby("symbol")}
     adjusted_symbols = []
-    if not overlap.empty:
-        pct_diff = (overlap["close_new"] - overlap["close_old"]).abs() / overlap["close_old"].replace(0, pd.NA)
-        adjusted_symbols = overlap.loc[pct_diff > ADJUSTMENT_TOLERANCE, "symbol"].unique().tolist()
+    updated_count = 0
 
-    refetch_symbols = sorted(set(new_symbols + adjusted_symbols))
-    if refetch_symbols:
-        print(f"Refreshing max history for {len(refetch_symbols)} symbol(s): {refetch_symbols}")
-        refreshed = fetch_all_stocks(refetch_symbols, start=None)
-        existing = existing[~existing["symbol"].isin(refetch_symbols)]
-        recent = recent[~recent["symbol"].isin(refetch_symbols)]
-        combined = pd.concat([existing, recent, refreshed], ignore_index=True)
-    else:
-        combined = pd.concat([existing, recent], ignore_index=True)
+    for symbol in to_incremental:
+        if symbol not in recent_by_symbol:
+            continue
 
-    combined = (
-        combined.drop_duplicates(subset=["symbol", "date"], keep="last")
-        .sort_values(["symbol", "date"])
-        .reset_index(drop=True)
-    )
-    combined.to_parquet(STOCKS_PARQUET, index=False, compression="snappy")
-    print(f"Updated {STOCKS_PARQUET}: {len(combined):,} rows (latest: {combined['date'].max().date()})")
+        df_old = existing_data[symbol]
+        df_new = recent_by_symbol[symbol]
+
+        # Check overlap dates for splits/bonuses/dividends
+        overlap = df_old.merge(df_new[["date", "close"]], on="date", suffixes=("_old", "_new"))
+        if not overlap.empty:
+            pct_diff = (overlap["close_new"] - overlap["close_old"]).abs() / overlap["close_old"].replace(0, pd.NA)
+            if (pct_diff > ADJUSTMENT_TOLERANCE).any():
+                adjusted_symbols.append(symbol)
+                continue
+
+        # Only rewrite file if there are new dates
+        if df_new["date"].max() > df_old["date"].max():
+            combined = pd.concat([df_old, df_new], ignore_index=True)
+            save_stock_parquet(symbol, combined)
+            updated_count += 1
+
+    # Re-fetch max history only for stocks affected by corporate actions
+    if adjusted_symbols:
+        print(f"Corporate action detected; refreshing max history for: {adjusted_symbols}")
+        refreshed_df = fetch_all_stocks(adjusted_symbols, start=None)
+        for symbol, group in refreshed_df.groupby("symbol"):
+            save_stock_parquet(symbol, group)
+            updated_count += 1
+
+    print(f"Incremental update complete: {updated_count} stock file(s) updated.")
 
 
 def update_benchmark(full_refresh: bool = False) -> None:
@@ -195,6 +227,10 @@ def update_benchmark(full_refresh: bool = False) -> None:
         return
 
     recent = recent.drop(columns=["symbol"])
+    if recent["date"].max() <= last_date:
+        print("Benchmark already up to date.")
+        return
+
     combined = (
         pd.concat([existing, recent], ignore_index=True)
         .drop_duplicates(subset=["date"], keep="last")
@@ -210,7 +246,7 @@ def main() -> None:
     parser.add_argument("--full-refresh", action="store_true", help="Re-download max history from scratch.")
     args = parser.parse_args()
 
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    STOCKS_DIR.mkdir(parents=True, exist_ok=True)
     update_stocks(full_refresh=args.full_refresh)
     update_benchmark(full_refresh=args.full_refresh)
 
