@@ -45,7 +45,7 @@ def load_config(capital_override: float | None = None) -> dict:
     s4 = json.loads(STEP4_CONFIG.read_text()) if STEP4_CONFIG.exists() else {}
 
     cfg = {
-        "strategy": "dual_sleeve_50_50",
+        "strategy": "dual_sleeve_50_50_v4",
         "initial_capital": float(s4.get("initial_capital", 500_000.0)),
         "ml_weight": 0.50,
         "mom_weight": 0.50,
@@ -54,15 +54,19 @@ def load_config(capital_override: float | None = None) -> dict:
         "ml_max_per_sector": 2,
         "prob_threshold": float(s4.get("prob_threshold", s3.get("selected_threshold", 0.22))),
         "max_mae_limit": float(s4.get("max_mae_limit", s3.get("max_mae_limit", -0.095))),
-        "min_turnover_cr_ml": float(s4.get("min_turnover_cr", s3.get("min_turnover_cr", 5.0))),
+        "min_turnover_cr_ml": float(
+            s4.get("min_turnover_cr_ml", s4.get("min_turnover_cr", s3.get("min_turnover_cr", 5.0)))
+        ),
         "target_pct": float(s4.get("target_pct", s3.get("target_pct", 0.20))),
-        "stop_pct_ml": float(s4.get("stop_pct", s3.get("stop_pct", 0.08))),
+        "stop_pct_ml": float(s4.get("stop_pct_ml", s4.get("stop_pct", s3.get("stop_pct", 0.08)))),
         "horizon_sessions": int(s4.get("horizon_sessions", s3.get("horizon_sessions", 22))),
-        # Sleeve B: Momentum Leaders V3
+        # Sleeve B: Momentum Leaders V3 + V4 Exit (2-Day / -2% below 50 DMA)
         "mom_max_positions": 10,
         "mom_max_per_sector": 2,
         "stop_pct_mom": 0.08,
         "min_turnover_cr_mom": 10.0,
+        "sma50_exit_days": 2,
+        "sma50_exit_buffer_pct": 0.02,
         # Execution costs
         "slippage_one_way": float(s4.get("slippage_one_way", 0.0015)),
         "dp_charge": float(s4.get("dp_charge", 15.93)),
@@ -180,7 +184,9 @@ def load_market_data(
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 4B: Dual-Sleeve (50% ML 22d + 50% Momentum V3) Daily Tracker.")
+    parser = argparse.ArgumentParser(
+        description="Step 4B: Final Dual-Sleeve V4 (50% ML 22d + 50% Mom V3 w/ 2d/-2% 50DMA Exit)."
+    )
     parser.add_argument("--reset", action="store_true", help="Reset paper-trading ledger to fresh starting capital.")
     parser.add_argument("--capital", type=float, default=None)
     parser.add_argument(
@@ -205,12 +211,11 @@ def main() -> None:
     all_sig_dates = sorted(signals_df["date"].unique())
     latest_date = all_sig_dates[-1]
 
-    # Auto-reset if upgrading from legacy single-sleeve state without dual-sleeve keys
     need_init = args.reset or not STATE_JSON.exists()
     if not need_init:
         existing = json.loads(STATE_JSON.read_text())
         if "cash_ml" not in existing or "cash_mom" not in existing:
-            print("Legacy single-sleeve portfolio_state.json detected — initializing Dual-Sleeve state.", flush=True)
+            print("Legacy single-sleeve portfolio_state.json detected — initializing Dual-Sleeve V4 state.", flush=True)
             need_init = True
 
     if need_init:
@@ -236,7 +241,7 @@ def main() -> None:
             if not dates_to_process:
                 dates_to_process = [latest_date]
             print(
-                f"Replaying Dual-Sleeve across {len(dates_to_process)} session(s) "
+                f"Replaying Dual-Sleeve V4 across {len(dates_to_process)} session(s) "
                 f"from {dates_to_process[0].date()} to {dates_to_process[-1].date()}...",
                 flush=True,
             )
@@ -248,6 +253,7 @@ def main() -> None:
                 f.unlink()
     else:
         state = json.loads(STATE_JSON.read_text())
+        state["strategy"] = cfg["strategy"]
         last_dt = pd.Timestamp(state["last_processed_date"]) if state["last_processed_date"] else None
         dates_to_process = [d for d in all_sig_dates if last_dt is None or d > last_dt]
 
@@ -274,6 +280,8 @@ def main() -> None:
     stop_pct_ml = float(cfg["stop_pct_ml"])
     stop_pct_mom = float(cfg["stop_pct_mom"])
     horizon = int(cfg["horizon_sessions"])
+    sma50_exit_days = int(cfg["sma50_exit_days"])
+    sma50_exit_buffer = float(cfg["sma50_exit_buffer_pct"])
 
     new_closed: list[dict] = []
     new_equity: list[dict] = []
@@ -320,6 +328,7 @@ def main() -> None:
                     "last_close": round(open_px, 2),
                     "last_sma50": round(sma50, 2) if np.isfinite(sma50) else None,
                     "score": order.get("score"),
+                    "below_sma50_streak": 0,
                     "exit_next_open": False,
                 }
             )
@@ -385,8 +394,15 @@ def main() -> None:
                     }
                 )
             else:
-                if sleeve == "Mom V3" and np.isfinite(sma50) and c < sma50:
-                    pos["exit_next_open"] = True
+                # V4 Exit Rule for Mom V3: exit next open after 2 consecutive closes < 50 DMA
+                # OR a single close <= -2% below 50 DMA.
+                if sleeve == "Mom V3" and np.isfinite(sma50):
+                    if c < sma50:
+                        pos["below_sma50_streak"] = int(pos.get("below_sma50_streak", 0)) + 1
+                        if pos["below_sma50_streak"] >= sma50_exit_days or c <= sma50 * (1.0 - sma50_exit_buffer):
+                            pos["exit_next_open"] = True
+                    else:
+                        pos["below_sma50_streak"] = 0
                 still_open.append(pos)
 
         state["open_positions"] = still_open
@@ -542,10 +558,10 @@ def main() -> None:
     pending_sells = [p for p in state["open_positions"] if p.get("exit_next_open")]
 
     lines = [
-        f"# Daily Dual-Sleeve Order Sheet — {state['last_processed_date']}",
+        f"# Daily Dual-Sleeve V4 Order Sheet — {state['last_processed_date']}",
         f"- **Combined NAV:** ₹{nav:,.2f} (**{total_ret:+.2%}** vs ₹{state['initial_capital']:,.0f}) | **Regime:** {regime}",
         f"- **Sleeve A (ML 22d):** ₹{nav_ml:,.2f} ({ml_ret:+.2%}) | Cash: ₹{state['cash_ml']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == 'ML 22d')}/{cfg['ml_max_positions']}",
-        f"- **Sleeve B (Mom V3):** ₹{nav_mom:,.2f} ({mom_ret:+.2%}) | Cash: ₹{state['cash_mom']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == 'Mom V3')}/{cfg['mom_max_positions']}",
+        f"- **Sleeve B (Mom V3 — 2d/-2% 50DMA):** ₹{nav_mom:,.2f} ({mom_ret:+.2%}) | Cash: ₹{state['cash_mom']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == 'Mom V3')}/{cfg['mom_max_positions']}",
         "",
         "## 1. Pending BUY Orders (Execute Next Session Open)",
     ]
@@ -559,13 +575,13 @@ def main() -> None:
             ]
         )
         for o in state["pending_buys"]:
-            tgt_str = f"₹{o['target_ref']:.2f}" if o.get("target_ref") is not None else "50 DMA Trail"
+            tgt_str = f"₹{o['target_ref']:.2f}" if o.get("target_ref") is not None else "2d/-2% 50 DMA"
             lines.append(
                 f"| {o['sleeve']} | **{o['symbol']}** | {o['sector']} | {o['ref_close']:.2f} | {o['est_qty']} | "
                 f"₹{o['alloc_cash']:,.0f} | {o.get('score_label', '')} | {tgt_str} | {o['stop_ref']:.2f} |"
             )
 
-    lines.extend(["", "## 2. Pending SELL Orders (Next Session Open — 50 DMA Exit)"])
+    lines.extend(["", "## 2. Pending SELL Orders (Next Session Open — V4 2d / -2% 50 DMA Exit)"])
     if not pending_sells:
         lines.append("_No pending next-open SELL orders._")
     else:
@@ -596,18 +612,25 @@ def main() -> None:
         for p in state["open_positions"]:
             unr = (p["last_close"] / p["entry_px"]) - 1.0
             days_str = f"{p['days_held']}/{horizon}" if p["sleeve"] == "ML 22d" else f"{p['days_held']}d"
-            tgt_col = (
-                f"Tgt ₹{p['target_px']:.2f}"
-                if p.get("target_px") is not None
-                else (f"50D ₹{p['last_sma50']:.2f}" if p.get("last_sma50") is not None else "50 DMA")
-            )
+            if p.get("target_px") is not None:
+                tgt_col = f"Tgt ₹{p['target_px']:.2f}"
+            elif p.get("last_sma50") is not None:
+                streak = int(p.get("below_sma50_streak", 0))
+                if p.get("exit_next_open"):
+                    tgt_col = f"EXIT < 50D (₹{p['last_sma50']:.2f})"
+                elif streak == 1:
+                    tgt_col = f"50D ₹{p['last_sma50']:.2f} (Day 1 < 50D)"
+                else:
+                    tgt_col = f"50D ₹{p['last_sma50']:.2f}"
+            else:
+                tgt_col = "50 DMA"
             lines.append(
                 f"| {p['sleeve']} | **{p['symbol']}** | {p['entry_date']} | {days_str} | {p['qty']} | "
                 f"{p['entry_px']:.2f} | {p['last_close']:.2f} | {unr:+.2%} | {p['stop_px']:.2f} | {tgt_col} |"
             )
 
     (ARTIFACTS_DIR / "daily_orders.md").write_text("\n".join(lines))
-    print(f"Done in {time.time() - t0:.1f}s! Updated Dual-Sleeve ledger & artifacts/daily_orders.md", flush=True)
+    print(f"Done in {time.time() - t0:.1f}s! Updated Dual-Sleeve V4 ledger & artifacts/daily_orders.md", flush=True)
 
 
 if __name__ == "__main__":
