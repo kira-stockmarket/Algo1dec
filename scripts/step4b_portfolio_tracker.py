@@ -17,6 +17,8 @@ LEDGER_CSV = PORTFOLIO_DIR / "trade_ledger.csv"
 EQUITY_CSV = PORTFOLIO_DIR / "equity_curve.csv"
 ARTIFACTS_DIR = Path("artifacts")
 
+_OHLC_CACHE: dict[str, dict[pd.Timestamp, tuple[float, float, float, float]]] = {}
+
 
 def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
@@ -40,17 +42,19 @@ def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.93) -
 
 
 def get_bar(symbol: str, dt: pd.Timestamp) -> tuple[float, float, float, float] | None:
-    p = RAW_STOCKS_DIR / f"{symbol}.parquet"
-    if not p.exists():
-        return None
-    df = normalize_dates(pd.read_parquet(p, columns=["date", "open", "high", "low", "close"]))
-    row = df.loc[df["date"] == dt]
-    if row.empty:
-        return None
-    r = row.iloc[-1]
-    if not np.isfinite(r["open"]) or r["open"] <= 0:
-        return None
-    return float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+    if symbol not in _OHLC_CACHE:
+        p = RAW_STOCKS_DIR / f"{symbol}.parquet"
+        if not p.exists():
+            _OHLC_CACHE[symbol] = {}
+        else:
+            df = normalize_dates(pd.read_parquet(p, columns=["date", "open", "high", "low", "close"]))
+            df = df.drop_duplicates("date", keep="last")
+            _OHLC_CACHE[symbol] = {
+                row.date: (float(row.open), float(row.high), float(row.low), float(row.close))
+                for row in df.itertuples(index=False)
+                if np.isfinite(row.open) and row.open > 0 and np.isfinite(row.close) and row.close > 0
+            }
+    return _OHLC_CACHE[symbol].get(dt)
 
 
 def load_config(capital_override: float | None = None) -> dict:
@@ -86,6 +90,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Step 4B: Daily Paper-Trading Portfolio Tracker & Order Sheet.")
     parser.add_argument("--reset", action="store_true", help="Reset paper-trading ledger to fresh starting capital.")
     parser.add_argument("--capital", type=float, default=None)
+    parser.add_argument(
+        "--start-date",
+        type=str,
+        default=None,
+        help="Optional replay start date (YYYY-MM-DD, used with --reset, e.g. 2026-10-01).",
+    )
     args = parser.parse_args()
 
     PORTFOLIO_DIR.mkdir(parents=True, exist_ok=True)
@@ -104,7 +114,18 @@ def main() -> None:
             "open_positions": [],
             "pending_buys": [],
         }
-        dates_to_process = [latest_date]
+        if args.start_date:
+            start_ts = pd.Timestamp(args.start_date).normalize()
+            dates_to_process = [d for d in all_sig_dates if d >= start_ts]
+            if not dates_to_process:
+                dates_to_process = [latest_date]
+            print(
+                f"Replaying {len(dates_to_process)} session(s) from {dates_to_process[0].date()} to {dates_to_process[-1].date()}...",
+                flush=True,
+            )
+        else:
+            dates_to_process = [latest_date]
+
         if args.reset:
             for f in (LEDGER_CSV, EQUITY_CSV):
                 if f.exists():
@@ -123,6 +144,11 @@ def main() -> None:
     stop_pct = float(cfg["stop_pct"])
     horizon = int(cfg["horizon_sessions"])
     trail_be = cfg.get("trail_breakeven_at")
+
+    sig_by_date = {
+        dt: grp.sort_values("ev_score", ascending=False)
+        for dt, grp in signals_df.loc[signals_df["date"].isin(dates_to_process)].groupby("date")
+    }
 
     for dt in dates_to_process:
         dt_str = str(dt.date())
@@ -240,8 +266,8 @@ def main() -> None:
 
         # 4. Queue next-morning BUY orders from today's signals
         slots_free = int(cfg["max_positions"]) - len(state["open_positions"])
-        if slots_free > 0:
-            day_sig = signals_df.loc[signals_df["date"] == dt].sort_values("ev_score", ascending=False)
+        if slots_free > 0 and dt in sig_by_date:
+            day_sig = sig_by_date[dt]
             eligible = day_sig[
                 (day_sig["p_hit"] >= float(cfg["prob_threshold"]))
                 & (day_sig["ev_score"] > 0.0)
@@ -308,7 +334,6 @@ def main() -> None:
             e_df = pd.concat([pd.read_csv(EQUITY_CSV), e_df], ignore_index=True).drop_duplicates("date", keep="last")
         e_df.to_csv(EQUITY_CSV, index=False)
 
-    # Render artifacts/daily_orders.md
     invested = sum(p["qty"] * p["last_close"] for p in state["open_positions"])
     nav = state["cash"] + invested
     total_ret = (nav / state["initial_capital"]) - 1.0
