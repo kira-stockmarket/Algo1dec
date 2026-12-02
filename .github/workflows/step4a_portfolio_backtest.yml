@@ -1,0 +1,51 @@
+name: Step 4A - Exact MTM Portfolio Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      capital:
+        description: "Starting capital in INR (e.g. 500000)"
+        required: true
+        default: "500000"
+      slippage_bps:
+        description: "One-way opening slippage in bps (15 = 0.15%)"
+        required: true
+        default: "15"
+      liquid_yield:
+        description: "Annual yield for liquid ETF comparison (0.06 = 6%)"
+        required: true
+        default: "0.06"
+
+permissions:
+  contents: write
+
+jobs:
+  step4a:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy pandas pyarrow
+
+      - name: Run Step 4A Exact MTM Backtest
+        run: |
+          python scripts/step4_portfolio_backtest.py \
+            --capital ${{ inputs.capital }} \
+            --slippage-bps ${{ inputs.slippage_bps }} \
+            --liquid-yield ${{ inputs.liquid_yield }}
+
+      - name: Commit Step 4A Report & Config
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add artifacts/step4_report.md artifacts/step4_config.json artifacts/step4_trades.csv artifacts/step4_equity_curve.csv
+          git diff --cached --quiet || git commit -m "Step 4A: Exact MTM portfolio backtest report"
+          git push
