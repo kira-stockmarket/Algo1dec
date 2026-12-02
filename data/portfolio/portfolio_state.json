@@ -1,7 +1,24 @@
 {
   "initial_capital": 500000.0,
-  "cash": 500000.0,
+  "cash": 506750.86,
   "last_processed_date": "2026-12-02",
-  "open_positions": [],
+  "open_positions": [
+    {
+      "symbol": "VISL",
+      "sector": "Metals & Mining",
+      "signal_date": "2026-11-18",
+      "entry_date": "2026-11-19",
+      "entry_px": 24.2,
+      "qty": 4176,
+      "buy_cost": 271.98,
+      "stop_px": 22.26,
+      "target_px": 29.04,
+      "days_held": 9,
+      "last_close": 23.86,
+      "p_hit": 0.2201,
+      "pred_mae": -0.0947,
+      "trailed_be": false
+    }
+  ],
   "pending_buys": []
 }
