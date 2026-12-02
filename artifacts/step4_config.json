@@ -1,0 +1,15 @@
+{
+  "initial_capital": 500000.0,
+  "max_positions": 6,
+  "max_per_sector": 2,
+  "prob_threshold": 0.22,
+  "max_mae_limit": -0.095,
+  "min_turnover_cr": 5.0,
+  "target_pct": 0.2,
+  "stop_pct": 0.08,
+  "horizon_sessions": 22,
+  "slippage_one_way": 0.0015,
+  "dp_charge": 15.93,
+  "trail_breakeven_at": null,
+  "inverse_mae_sizing": false
+}
