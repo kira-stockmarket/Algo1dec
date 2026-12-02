@@ -1,6 +1,6 @@
 # Nifty 100 Daily Signals (Final Step 3) — 2026-12-02
 - **Entry Rule:** Execute at next session Open (`t+1`) | **Target:** `+12%` | **Stop:** `-6%` | **Max Hold:** 20 sessions
-- **Frozen Gate:** `p_hit >= 0.22`, `EV > 0`, `pred_mae >= -7.5%`, `20d Med Turnover >= ₹5.0 Cr`
+- **Frozen Gate:** `p_hit >= 0.25`, `EV > 0`, `pred_mae >= -9.5%`, `20d Med Turnover >= ₹5.0 Cr`
 - **Qualified BUY Signals Today:** **89**
 
 ## Actionable BUY Candidates (Execute Next Session Open)
