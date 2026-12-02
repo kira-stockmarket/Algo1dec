@@ -443,6 +443,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Step 4A: Anti-Churn A/B Test on Dual-Sleeve (Mom V3 Filters).")
     parser.add_argument("--capital", type=float, default=500_000.0)
     parser.add_argument("--slippage-bps", type=float, default=15.0)
+    parser.add_argument("--liquid-yield", type=float, default=0.06)
     args = parser.parse_args()
 
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
