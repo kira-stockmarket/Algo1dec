@@ -339,7 +339,7 @@ def main() -> None:
     parser.add_argument("--round-trip-cost", type=float, default=0.004)
     parser.add_argument("--min-turnover-cr", type=float, default=5.0)
     parser.add_argument("--max-positions", type=int, default=6)
-    parser.add_argument("--max-mae-limit", type=float, default=-0.095)
+    parser.add_argument("--max-mae-limit", type=float, default=-0.075)
     parser.add_argument("--evaluate-holdout", action="store_true")
     args = parser.parse_args()
 
@@ -612,7 +612,7 @@ def main() -> None:
     oos_df["pred_mae"] = pred_mae_all
     oos_df["ev_score"] = ev_all
 
-    candidate_thresholds = [0.16, 0.18, 0.20, 0.22, 0.24, 0.25, 0.28, 0.30]
+    candidate_thresholds = [0.22, 0.25, 0.28, 0.31, 0.34, 0.37, 0.40, 0.44]
     sweep_rows = []
     best_thresh = 0.25
     best_obj = -1e9
