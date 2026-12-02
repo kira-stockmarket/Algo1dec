@@ -1,6 +1,7 @@
 import argparse
 import gc
 import json
+import time
 from pathlib import Path
 
 import lightgbm as lgb
@@ -39,9 +40,7 @@ def build_labels(
     o = df["open"].to_numpy(dtype=np.float64)
     h = df["high"].to_numpy(dtype=np.float64)
     l = df["low"].to_numpy(dtype=np.float64)
-    c = df["close"].to_numpy(dtype=np.float64)
 
-    # Entry at t+1 Open
     entry = np.full(n, np.nan)
     entry[:-1] = o[1:]
 
@@ -53,7 +52,6 @@ def build_labels(
     max_h = np.full(n, -np.inf)
     min_l = np.full(n, np.inf)
 
-    # Walk forward h = 1..horizon trading sessions (t+1 to t+horizon)
     for step in range(1, horizon + 1):
         valid_len = n - step
         if valid_len <= 0:
@@ -68,7 +66,6 @@ def build_labels(
         stop_now = active & (lo_s <= stop_px[:valid_len])
         stopped[:valid_len] |= stop_now
 
-        # Target counts only if NOT stopped on or before this candle
         tgt_now = active & (~stop_now) & (hi_s >= target_px[:valid_len])
         hit_target[:valid_len] |= tgt_now
 
@@ -76,7 +73,6 @@ def build_labels(
     mfe = (max_h / entry) - 1.0
     mae = (min_l / entry) - 1.0
 
-    # Last `horizon` rows do not have complete forward windows
     y[-horizon:] = np.nan
     mfe[-horizon:] = np.nan
     mae[-horizon:] = np.nan
@@ -87,7 +83,7 @@ def build_labels(
 
 
 def precision_at_k(y_true: np.ndarray, scores: np.ndarray, frac: float = 0.05) -> float:
-    k = max(10, int(len(y_true) * frac))
+    k = max(5, int(len(y_true) * frac))
     top_idx = np.argpartition(scores, -k)[-k:]
     return float(np.mean(y_true[top_idx]))
 
@@ -101,7 +97,6 @@ def build_purged_folds(
     """Chronological expanding-window folds with 22-session purge and 5-session embargo."""
     unique_dates = np.sort(dates.unique())
     total = len(unique_dates)
-    # Use first 40% as minimum train, split remaining 60% into n_folds validation blocks
     init_train = int(total * 0.40)
     val_block = (total - init_train) // n_folds
 
@@ -117,27 +112,28 @@ def build_purged_folds(
 
         tr_mask = (dates <= train_cutoff).to_numpy()
         va_mask = ((dates >= val_start) & (dates <= val_end)).to_numpy()
-        if tr_mask.sum() > 1000 and va_mask.sum() > 500:
+        if tr_mask.sum() >= 200 and va_mask.sum() >= 50:
             folds.append((np.where(tr_mask)[0], np.where(va_mask)[0]))
     return folds
 
 
 def univariate_pr_auc(x: np.ndarray, y: np.ndarray) -> float:
     mask = np.isfinite(x)
-    if mask.sum() < 500:
+    if mask.sum() < 50:
         return 0.0
     xv = x[mask]
     yv = y[mask]
-    if np.std(xv) < 1e-8 or yv.sum() < 10:
+    if np.std(xv) < 1e-8 or yv.sum() < 2:
         return 0.0
-    # Check both directions since a feature can be negatively predictive
     p_pos = average_precision_score(yv, xv)
     p_neg = average_precision_score(yv, -xv)
     return float(max(p_pos, p_neg))
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Step 2A: Build 1,425+ features and select top 200–400.")
+    t0 = time.time()
+    parser = argparse.ArgumentParser(description="Step 2A: Build 1,425+ features and select top 200-400.")
+    parser.add_argument("--symbols", type=str, default="", help="Comma-separated symbols (blank = all 100).")
     parser.add_argument("--start-date", type=str, default="2010-01-01")
     parser.add_argument("--holdout-months", type=int, default=18)
     parser.add_argument("--target-features", type=int, default=250)
@@ -150,13 +146,21 @@ def main() -> None:
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     start_ts = pd.Timestamp(args.start_date)
 
-    print("1/6 Building market & sector context...")
+    print("1/6 Building market & sector context...", flush=True)
     market_df, sector_dfs, industry_map = build_market_and_sector_context(
         STOCKS_DIR, BENCHMARK_PARQUET, UNIVERSE_CSV
     )
 
-    print("2/6 Generating 1,425+ features and labels across Nifty 100...")
-    stock_files = sorted(STOCKS_DIR.glob("*.parquet"))
+    all_stock_files = sorted(STOCKS_DIR.glob("*.parquet"))
+    if args.symbols.strip():
+        wanted = {s.strip().upper() for s in args.symbols.split(",") if s.strip()}
+        stock_files = [p for p in all_stock_files if p.stem.upper() in wanted]
+        if not stock_files:
+            raise ValueError(f"None of the requested symbols {wanted} were found in {STOCKS_DIR}/")
+    else:
+        stock_files = all_stock_files
+
+    print(f"2/6 Generating features and labels for {len(stock_files)} stock(s)...", flush=True)
     all_X, all_meta = [], []
     registry_rows: list[dict] = []
 
@@ -193,12 +197,14 @@ def main() -> None:
         all_meta.append(meta)
         all_X.append(joined.drop(columns=["y", "mfe", "mae"]).reset_index(drop=True))
 
+        if (i + 1) % 10 == 0 or (i + 1) == len(stock_files):
+            print(f"  Processed {i + 1}/{len(stock_files)} stocks ({time.time() - t0:.1f}s)", flush=True)
+
     X_full = pd.concat(all_X, ignore_index=True)
     meta_full = pd.concat(all_meta, ignore_index=True)
     del all_X, all_meta
     gc.collect()
 
-    # Keep final holdout period completely untouched
     max_date = meta_full["date"].max()
     holdout_cutoff = max_date - pd.DateOffset(months=args.holdout_months)
     res_mask = (meta_full["date"] < holdout_cutoff).to_numpy()
@@ -219,13 +225,16 @@ def main() -> None:
     base_rate = float(y.mean())
     print(
         f"Research dataset: {len(X):,} rows, {X.shape[1]} candidate features, "
-        f"holdout locked from {holdout_cutoff.date()}, base hit rate: {base_rate:.2%}"
+        f"holdout locked from {holdout_cutoff.date()}, base hit rate: {base_rate:.2%} "
+        f"({int(y.sum())} positives)",
+        flush=True,
     )
 
     # =========================================================================
-    # STAGE 1: Data-Quality Screening (~1,425 -> ~1,000)
+    # STAGE 1: Data-Quality Screening
     # =========================================================================
-    print("3/6 Stage 1: Data-quality screening...")
+    print("3/6 Stage 1: Data-quality screening...", flush=True)
+    min_valid_rows = min(1000, max(100, int(len(X) * 0.5)))
     stage1_keep = []
     for col in X.columns:
         arr = X[col].to_numpy(dtype=np.float32)
@@ -235,30 +244,32 @@ def main() -> None:
             reg_df.loc[col, "stage_status"] = "dropped_stage1_nan"
             continue
         valid = arr[np.isfinite(arr)]
-        if len(valid) < 1000 or np.std(valid) < 1e-7:
+        if len(valid) < min_valid_rows or np.std(valid) < 1e-7:
             reg_df.loc[col, "stage_status"] = "dropped_stage1_const"
             continue
         stage1_keep.append(col)
         reg_df.loc[col, "stage_status"] = "passed_stage1"
 
-    print(f"Stage 1 passed: {len(stage1_keep)} / {X.shape[1]}")
+    print(f"Stage 1 passed: {len(stage1_keep)} / {X.shape[1]} ({time.time() - t0:.1f}s)", flush=True)
 
     # =========================================================================
-    # STAGE 2: Redundancy Screening via Hierarchical Correlation Clustering
+    # STAGE 2: Fast Vectorized Spearman Redundancy Clustering
     # =========================================================================
-    print("4/6 Stage 2: Redundancy clustering...")
-    # Sample up to 60k rows chronologically for fast correlation matrix
+    print("4/6 Stage 2: Fast Spearman redundancy clustering...", flush=True)
     rng = np.random.default_rng(42)
-    sample_idx = np.sort(rng.choice(len(X), size=min(60_000, len(X)), replace=False))
+    sample_idx = np.sort(rng.choice(len(X), size=min(40_000, len(X)), replace=False))
     X_s1_sample = X.loc[sample_idx, stage1_keep]
     y_sample = y[sample_idx]
 
-    # Quick univariate PR-AUC on sample to pick cluster representatives
     uni_scores = {c: univariate_pr_auc(X_s1_sample[c].to_numpy(), y_sample) for c in stage1_keep}
 
-    corr = X_s1_sample.corr(method="spearman").abs().fillna(0.0).to_numpy()
+    # Fast Spearman: rank columns to [0, 1], fill NaNs with median 0.5, then BLAS corrcoef
+    ranked = X_s1_sample.rank(pct=True).fillna(0.5).to_numpy(dtype=np.float32)
+    corr = np.abs(np.corrcoef(ranked, rowvar=False))
+    corr = np.nan_to_num(corr, nan=0.0)
     np.fill_diagonal(corr, 1.0)
     dist = np.clip(1.0 - corr, 0.0, 1.0)
+
     Z = linkage(squareform(dist, checks=False), method="average")
     clusters = fcluster(Z, t=1.0 - args.corr_threshold, criterion="distance")
 
@@ -272,45 +283,42 @@ def main() -> None:
         best_col = max(cols, key=lambda c: uni_scores[c])
         stage2_keep.append(best_col)
         for c in cols:
-            if c == best_col:
-                reg_df.loc[c, "stage_status"] = "passed_stage2"
-            else:
-                reg_df.loc[c, "stage_status"] = "dropped_stage2_redundant"
+            reg_df.loc[c, "stage_status"] = (
+                "passed_stage2" if c == best_col else "dropped_stage2_redundant"
+            )
 
-    print(f"Stage 2 passed (unique clusters at |r|<{args.corr_threshold}): {len(stage2_keep)}")
+    print(f"Stage 2 passed: {len(stage2_keep)} clusters ({time.time() - t0:.1f}s)", flush=True)
 
     # =========================================================================
     # STAGE 3: Chronological Purged Walk-Forward Predictive Screening
     # =========================================================================
-    print("5/6 Stage 3: Purged walk-forward OOS screening...")
+    print("5/6 Stage 3: Purged walk-forward OOS screening...", flush=True)
     folds = build_purged_folds(meta["date"], n_folds=4, purge_days=args.horizon, embargo_days=5)
+    if not folds:
+        raise RuntimeError("Not enough history to construct purged walk-forward folds.")
 
     stage3_scores = {}
     for col in stage2_keep:
         arr = X[col].to_numpy(dtype=np.float32)
-        fold_aucs = []
-        for _, va_idx in folds:
-            fold_aucs.append(univariate_pr_auc(arr[va_idx], y[va_idx]))
+        fold_aucs = [univariate_pr_auc(arr[va_idx], y[va_idx]) for _, va_idx in folds]
         mean_auc = float(np.mean(fold_aucs))
         std_auc = float(np.std(fold_aucs))
-        # Stability-penalized OOS lift over base rate
         stab_score = (mean_auc - base_rate) - 0.5 * std_auc
         reg_df.loc[col, "oos_pr_auc"] = mean_auc
         reg_df.loc[col, "oos_stability"] = stab_score
         stage3_scores[col] = stab_score
 
-    # Keep top ~450 (or at least 1.5x target) for joint LightGBM + XGBoost modeling
-    s3_limit = min(len(stage2_keep), max(450, int(args.target_features * 1.6)))
+    s3_limit = min(len(stage2_keep), max(350, int(args.target_features * 1.5)))
     stage3_keep = sorted(stage2_keep, key=lambda c: stage3_scores[c], reverse=True)[:s3_limit]
     for col in stage2_keep:
         reg_df.loc[col, "stage_status"] = "passed_stage3" if col in stage3_keep else "dropped_stage3_weak_oos"
 
-    print(f"Stage 3 passed: {len(stage3_keep)}")
+    print(f"Stage 3 passed: {len(stage3_keep)} ({time.time() - t0:.1f}s)", flush=True)
 
     # =========================================================================
-    # STAGE 4: Complementary & Risk-Aware Selection (LightGBM + XGBoost)
+    # STAGE 4: Joint LightGBM + XGBoost Selection
     # =========================================================================
-    print("6/6 Stage 4: Joint LightGBM + XGBoost purged walk-forward selection...")
+    print("6/6 Stage 4: Joint LightGBM + XGBoost purged walk-forward selection...", flush=True)
     X_s3 = X[stage3_keep]
     lgb_imp = np.zeros(len(stage3_keep), dtype=np.float64)
     xgb_imp = np.zeros(len(stage3_keep), dtype=np.float64)
@@ -320,14 +328,20 @@ def main() -> None:
         X_tr, y_tr = X_s3.iloc[tr_idx], y[tr_idx]
         X_va, y_va = X_s3.iloc[va_idx], y[va_idx]
 
-        # LightGBM
+        if y_tr.sum() < 5 or y_va.sum() < 2:
+            print(f"  Fold {f_i+1}: skipped (too few positives: tr={y_tr.sum()}, va={y_va.sum()})", flush=True)
+            continue
+
+        min_child_lgb = max(15, min(100, len(X_tr) // 50))
+        min_child_xgb = max(5, min(50, len(X_tr) // 100))
+
         lgb_model = lgb.LGBMClassifier(
-            n_estimators=400,
+            n_estimators=300,
             learning_rate=0.03,
             num_leaves=31,
             subsample=0.8,
             colsample_bytree=0.5,
-            min_child_samples=100,
+            min_child_samples=min_child_lgb,
             random_state=42 + f_i,
             n_jobs=-1,
             verbose=-1,
@@ -336,23 +350,22 @@ def main() -> None:
             X_tr,
             y_tr,
             eval_set=[(X_va, y_va)],
-            callbacks=[lgb.early_stopping(40, verbose=False)],
+            callbacks=[lgb.early_stopping(30, verbose=False)],
         )
         p_lgb = lgb_model.predict_proba(X_va)[:, 1]
         g_lgb = lgb_model.booster_.feature_importance(importance_type="gain")
         lgb_imp += g_lgb / (g_lgb.sum() + 1e-12)
 
-        # XGBoost
         xgb_model = xgb.XGBClassifier(
-            n_estimators=400,
+            n_estimators=300,
             learning_rate=0.03,
             max_depth=5,
             subsample=0.8,
             colsample_bytree=0.5,
-            min_child_weight=50,
+            min_child_weight=min_child_xgb,
             tree_method="hist",
             eval_metric="aucpr",
-            early_stopping_rounds=40,
+            early_stopping_rounds=30,
             random_state=142 + f_i,
             n_jobs=-1,
         )
@@ -365,8 +378,7 @@ def main() -> None:
         pr_auc = average_precision_score(y_va, p_ens)
         p_at_5 = precision_at_k(y_va, p_ens, frac=0.05)
 
-        # Risk metrics on top 5% predictions
-        k = max(10, int(len(y_va) * 0.05))
+        k = max(5, int(len(y_va) * 0.05))
         top_mask = np.argpartition(p_ens, -k)[-k:]
         top_mfe = float(np.nanmedian(meta["mfe"].to_numpy()[va_idx][top_mask]))
         top_mae = float(np.nanmedian(meta["mae"].to_numpy()[va_idx][top_mask]))
@@ -380,9 +392,12 @@ def main() -> None:
                 "median_mae_top5": round(top_mae, 4),
             }
         )
-        print(f"  Fold {f_i+1}: PR-AUC={pr_auc:.4f}, P@5%={p_at_5:.2%}, MedMFE={top_mfe:.2%}, MedMAE={top_mae:.2%}")
+        print(
+            f"  Fold {f_i+1}: PR-AUC={pr_auc:.4f}, P@5%={p_at_5:.2%}, "
+            f"MedMFE={top_mfe:.2%}, MedMAE={top_mae:.2%} ({time.time() - t0:.1f}s)",
+            flush=True,
+        )
 
-    # Combine rank-normalized LightGBM gain + XGBoost gain + OOS univariate stability
     s_lgb = pd.Series(lgb_imp, index=stage3_keep).rank(pct=True)
     s_xgb = pd.Series(xgb_imp, index=stage3_keep).rank(pct=True)
     s_oos = pd.Series({c: stage3_scores[c] for c in stage3_keep}).rank(pct=True)
@@ -391,7 +406,6 @@ def main() -> None:
     for col, sc in final_score.items():
         reg_df.loc[col, "ml_score"] = float(sc)
 
-    # Family-diverse selection: guarantee top 3 per family first, then fill to target_features
     selected = []
     for fam_id in sorted(reg_df["family_id"].unique()):
         fam_cands = [c for c in stage3_keep if reg_df.loc[c, "family_id"] == fam_id]
@@ -406,11 +420,11 @@ def main() -> None:
     for col in stage3_keep:
         reg_df.loc[col, "stage_status"] = "selected" if col in selected else "dropped_stage4_ml"
 
-    # Export artifacts
     reg_out = reg_df.reset_index()
     reg_out.to_csv(ARTIFACTS_DIR / "feature_registry.csv", index=False)
 
     sel_payload = {
+        "symbols_used": [p.stem for p in stock_files],
         "target_count": len(selected),
         "horizon_sessions": args.horizon,
         "target_pct": args.target_pct,
@@ -422,10 +436,12 @@ def main() -> None:
     }
     (ARTIFACTS_DIR / "selected_features.json").write_text(json.dumps(sel_payload, indent=2))
 
-    # Concise Markdown report
     fam_counts = reg_out[reg_out["stage_status"] == "selected"].groupby(["family_id", "family_name"]).size()
+    scope_label = args.symbols.strip() if args.symbols.strip() else f"All {len(stock_files)} stocks"
     lines = [
         "# Step 2A Feature Selection Report",
+        f"- **Scope:** {scope_label}",
+        f"- **Runtime:** {time.time() - t0:.1f}s",
         f"- **Initial candidates:** {len(reg_out)}",
         f"- **Stage 1 (Quality):** {len(stage1_keep)}",
         f"- **Stage 2 (Redundancy |r|<{args.corr_threshold}):** {len(stage2_keep)}",
@@ -448,7 +464,7 @@ def main() -> None:
         lines.append(f"| {fid}. {fname} | {cnt} |")
 
     (ARTIFACTS_DIR / "selection_report.md").write_text("\n".join(lines))
-    print(f"Done! Saved registry and {len(selected)} selected features to {ARTIFACTS_DIR}/")
+    print(f"Done in {time.time() - t0:.1f}s! Saved {len(selected)} selected features to {ARTIFACTS_DIR}/", flush=True)
 
 
 if __name__ == "__main__":
