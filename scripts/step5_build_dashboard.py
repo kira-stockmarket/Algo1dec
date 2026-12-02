@@ -17,6 +17,15 @@ STEP4_CONFIG = ARTIFACTS_DIR / "step4_config.json"
 DOCS_DIR = Path("docs")
 OUT_HTML = DOCS_DIR / "index.html"
 
+SLEEVE_ML = "ML 22d"
+SLEEVE_MOM = "Mom V4"
+
+
+def norm_sleeve(val: str | None) -> str:
+    if not val or val == SLEEVE_ML:
+        return SLEEVE_ML
+    return SLEEVE_MOM
+
 
 def safe_read_csv(path: Path) -> list[dict]:
     if not path.exists() or path.stat().st_size == 0:
@@ -43,13 +52,16 @@ def build_payload() -> dict:
     sma50_exit_buffer = float(cfg.get("sma50_exit_buffer_pct", 0.02))
 
     ledger = safe_read_csv(LEDGER_CSV)
+    for t in ledger:
+        t["sleeve"] = norm_sleeve(t.get("sleeve"))
+
     equity = safe_read_csv(EQUITY_CSV)
     signals = safe_read_csv(LATEST_SIGNALS_CSV)
 
     last_dt = state.get("last_processed_date") or (equity[-1]["date"] if equity else "N/A")
     nifty_above_50 = bool(state.get("nifty_above_50", False))
     open_positions = state.get("open_positions", [])
-    pending_buys = state.get("pending_buys", [])
+    pending_buys = [{**b, "sleeve": norm_sleeve(b.get("sleeve"))} for b in state.get("pending_buys", [])]
 
     live_rows = []
     sell_alerts = []
@@ -60,7 +72,7 @@ def build_payload() -> dict:
     open_mom = 0
 
     for p in open_positions:
-        sleeve = p.get("sleeve", "ML 22d")
+        sleeve = norm_sleeve(p.get("sleeve"))
         cmp_px = float(p["last_close"])
         entry_px = float(p["entry_px"])
         stop_px = float(p["stop_px"])
@@ -79,7 +91,7 @@ def build_payload() -> dict:
         to_target = (target_px / cmp_px) - 1.0 if (target_px is not None and cmp_px > 0) else None
         to_sma50 = (cmp_px / sma50_px) - 1.0 if (sma50_px is not None and sma50_px > 0) else None
 
-        if sleeve == "ML 22d":
+        if sleeve == SLEEVE_ML:
             inv_ml += mv
             open_ml += 1
         else:
@@ -98,7 +110,7 @@ def build_payload() -> dict:
                 "to_stop_pct": round(to_stop, 4),
                 "to_target_pct": round(to_target, 4) if to_target is not None else None,
                 "to_sma50_pct": round(to_sma50, 4) if to_sma50 is not None else None,
-                "horizon": horizon if sleeve == "ML 22d" else None,
+                "horizon": horizon if sleeve == SLEEVE_ML else None,
                 "below_sma50_streak": below_streak,
                 "exit_next_open": exit_next_open,
             }
@@ -115,13 +127,13 @@ def build_payload() -> dict:
                 {
                     "sleeve": sleeve,
                     "symbol": p["symbol"],
-                    "type": "SELL NEXT OPEN (50 DMA)",
+                    "type": "SELL NEXT OPEN (V4 50 DMA)",
                     "qty": qty,
                     "cmp": round(cmp_px, 2),
                     "note": f"Triggered V4 exit ({trigger_txt}; {dma_txt}) — sell at next session Open ({u_ret * 100:+.2f}%)",
                 }
             )
-        elif sleeve == "Mom V3" and below_streak >= 1:
+        elif sleeve == SLEEVE_MOM and below_streak >= 1:
             dma_txt = f"₹{sma50_px:.2f}" if sma50_px is not None else "50 DMA"
             sell_alerts.append(
                 {
@@ -133,7 +145,7 @@ def build_payload() -> dict:
                     "note": f"Day 1 close below 50 DMA ({dma_txt}) — exits next open if it closes < 50 DMA again tomorrow",
                 }
             )
-        elif sleeve == "ML 22d" and days >= horizon - 1:
+        elif sleeve == SLEEVE_ML and days >= horizon - 1:
             sell_alerts.append(
                 {
                     "sleeve": sleeve,
@@ -166,7 +178,7 @@ def build_payload() -> dict:
                     "note": f"Within {to_target * 100:.1f}% of +20% target — verify GTT at ₹{target_px:.2f}",
                 }
             )
-        elif sleeve == "Mom V3" and to_sma50 is not None and to_sma50 <= 0.025:
+        elif sleeve == SLEEVE_MOM and to_sma50 is not None and to_sma50 <= 0.025:
             sell_alerts.append(
                 {
                     "sleeve": sleeve,
@@ -182,7 +194,7 @@ def build_payload() -> dict:
     for t in today_exits:
         sell_alerts.append(
             {
-                "sleeve": t.get("sleeve", "ML 22d"),
+                "sleeve": norm_sleeve(t.get("sleeve")),
                 "symbol": t["symbol"],
                 "type": f"CLOSED ({str(t.get('exit_reason', '')).upper()})",
                 "qty": int(t["qty"]),
@@ -371,7 +383,7 @@ def render_html(payload: dict) -> str:
 <div class="wrap">
   <header>
     <div>
-      <h1>Nifty 500 Dual-Sleeve Desk (50% ML 22d + 50% Mom V3)</h1>
+      <h1>Nifty 500 Dual-Sleeve Desk (50% ML 22d + 50% Mom V4)</h1>
       <div class="sub" id="subline">Loading...</div>
     </div>
     <div class="pills">
@@ -402,11 +414,11 @@ def render_html(payload: dict) -> str:
 
   <section class="card">
     <div class="card-head">
-      <h2>Live Open Positions (CMP, Hard Stop &amp; Target / 50 DMA Trail)</h2>
+      <h2>Live Open Positions (CMP, Hard Stop &amp; Target / V4 50 DMA Trail)</h2>
       <div class="tabs" id="live-tabs">
         <button class="tab active" data-filter="ALL">All</button>
         <button class="tab" data-filter="ML 22d">ML 22d</button>
-        <button class="tab" data-filter="Mom V3">Mom V3</button>
+        <button class="tab" data-filter="Mom V4">Mom V4</button>
       </div>
     </div>
     <div class="tbl-wrap" id="live-container"></div>
@@ -457,12 +469,12 @@ rPill.textContent = M.nifty_above_50 ? 'Nifty > 50 DMA: BULLISH' : 'Nifty < 50 D
 rPill.className = `pill ${{M.nifty_above_50 ? 'pill-bull' : 'pill-bear'}}`;
 
 document.getElementById('gate-pill').textContent =
-  `ML: p>=${{(M.gate.p_hit*100).toFixed(0)}}%, MAE>=${{(M.gate.pred_mae*100).toFixed(1)}}% | Mom V3: 10 Slots, ${{M.gate.sma50_exit_days}}d/-${{(M.gate.sma50_exit_buffer*100).toFixed(0)}}% 50DMA`;
+  `ML 22d: p>=${{(M.gate.p_hit*100).toFixed(0)}}%, MAE>=${{(M.gate.pred_mae*100).toFixed(1)}}% | Mom V4: 10 Slots, ${{M.gate.sma50_exit_days}}d/-${{(M.gate.sma50_exit_buffer*100).toFixed(0)}}% 50DMA`;
 
 const kpis = [
   {{ label: 'Combined NAV', val: inr.format(S.nav), meta: `Total: ${{pct(S.total_ret, true)}} (Start ${{inr.format(S.initial_capital)}})`, c: cls(S.total_ret) }},
   {{ label: 'Sleeve A: ML 22d', val: inr.format(S.nav_ml), meta: `${{pct(S.ml_ret, true)}} • ${{S.open_ml}}/${{S.ml_max_positions}} slots`, c: cls(S.ml_ret) }},
-  {{ label: 'Sleeve B: Mom V3', val: inr.format(S.nav_mom), meta: `${{pct(S.mom_ret, true)}} • ${{S.open_mom}}/${{S.mom_max_positions}} slots`, c: cls(S.mom_ret) }},
+  {{ label: 'Sleeve B: Mom V4', val: inr.format(S.nav_mom), meta: `${{pct(S.mom_ret, true)}} • ${{S.open_mom}}/${{S.mom_max_positions}} slots`, c: cls(S.mom_ret) }},
   {{ label: 'Unrealized P&L', val: inr.format(S.unrealized_pnl), meta: `${{S.open_slots}}/${{S.max_positions}} total open`, c: cls(S.unrealized_pnl) }},
   {{ label: 'Realized P&L', val: inr.format(S.realized_pnl), meta: `${{S.closed_trades}} closed • WR ${{(S.win_rate*100).toFixed(1)}}% • PF ${{S.profit_factor.toFixed(2)}}`, c: cls(S.realized_pnl) }},
   {{ label: 'Invested / Cash', val: inr.format(S.invested), meta: `Util ${{(S.utilization*100).toFixed(1)}}% • Cash ${{inr.format(S.cash)}}`, c: '' }},
@@ -537,7 +549,7 @@ function renderLive() {{
       <thead>
         <tr>
           <th class="l">Sleeve</th><th class="l">Symbol</th><th>Entry Date</th><th>Days</th><th>Qty</th>
-          <th>Entry (₹)</th><th>CMP (₹)</th><th>P&amp;L (₹)</th><th>P&amp;L %</th><th>Hard Stop (₹)</th><th>Target / 50 DMA</th>
+          <th>Entry (₹)</th><th>CMP (₹)</th><th>P&amp;L (₹)</th><th>P&amp;L %</th><th>Hard Stop (₹)</th><th>Target / V4 50 DMA</th>
         </tr>
       </thead>
       <tbody>
@@ -608,7 +620,7 @@ if (DATA.equity_curve.length && DATA.equity_curve[0].nav_ml != null) {{
     tension: 0.15
   }});
   datasets.push({{
-    label: 'Sleeve B: Mom V3 (₹)',
+    label: 'Sleeve B: Mom V4 (₹)',
     data: DATA.equity_curve.map(r => r.nav_mom),
     borderColor: '#a855f7',
     borderDash: [5, 4],
