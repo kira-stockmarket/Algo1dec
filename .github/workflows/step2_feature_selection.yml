@@ -3,6 +3,11 @@ name: Step 2A - Feature Research & ML Selection
 on:
   workflow_dispatch:
     inputs:
+      symbols:
+        description: "Comma-separated symbols (e.g. RELIANCE) or leave blank for all 100"
+        required: false
+        default: "RELIANCE"
+        type: string
       target_features:
         description: "Final feature count (200-400)"
         required: false
@@ -43,11 +48,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements/step2_selection.txt
 
-      - name: Run 1,425+ Feature Generation & 4-Stage Selection
+      - name: Run Feature Generation & 4-Stage Selection
         env:
           PYTHONPATH: scripts
         run: |
           python scripts/step2_select_features.py \
+            --symbols "${{ inputs.symbols }}" \
             --start-date "${{ inputs.start_date }}" \
             --target-features "${{ inputs.target_features }}" \
             --corr-threshold "${{ inputs.corr_threshold }}"
@@ -60,6 +66,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "No artifact changes to commit."
           else
-            git commit -m "research: update feature registry and top ${{ inputs.target_features }} features"
+            git commit -m "research: update feature registry (${{ inputs.symbols || 'all-100' }})"
             git push
           fi
