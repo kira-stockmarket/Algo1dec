@@ -102,9 +102,9 @@
     "ZYDUSLIFE"
   ],
   "target_count": 250,
-  "horizon_sessions": 22,
-  "target_pct": 0.2,
-  "stop_pct": 0.08,
+  "horizon_sessions": 20,
+  "target_pct": 0.12,
+  "stop_pct": 0.06,
   "holdout_locked_from": "2025-04-27",
   "base_hit_rate": 0.07839,
   "fold_metrics": [
