@@ -1,6 +1,6 @@
 # Step 2A Feature Selection Report
 - **Scope:** RELIANCE
-- **Runtime:** 10.8s
+- **Runtime:** 11.7s
 - **Initial candidates:** 1459
 - **Stage 1 (Quality):** 1441
 - **Stage 2 (Redundancy |r|<0.85):** 693
