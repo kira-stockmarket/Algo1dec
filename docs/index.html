@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nifty 500 Breakout Desk</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.2/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #222d40;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    h1 { font-size: 1.45rem; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.85rem; margin-top: 3px; }
+    .pill {
+      background: #1a2436; border: 1px solid var(--border); padding: 6px 12px;
+      border-radius: 999px; font-size: 0.8rem; color: var(--muted);
+    }
+    .grid-kpi {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 12px; margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+    }
+    .kpi .label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi .val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+    .kpi .meta { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .warn { color: var(--amber); }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; margin-bottom: 18px;
+    }
+    .card-head {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+      gap: 10px; margin-bottom: 12px;
+    }
+    .card h2 { font-size: 1.05rem; font-weight: 600; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    @media (max-width: 960px) { .two-col { grid-template-columns: 1fr; } }
+    .tbl-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { padding: 9px 10px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th:first-child, td:first-child, th.l, td.l { text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; }
+    tbody tr:hover { background: rgba(255,255,255,0.025); }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
+    }
+    .b-buy { background: rgba(16,185,129,0.16); color: var(--green); }
+    .b-sell { background: rgba(239,68,68,0.16); color: var(--red); }
+    .b-warn { background: rgba(245,158,11,0.16); color: var(--amber); }
+    .b-muted { background: rgba(139,155,180,0.16); color: var(--muted); }
+    .empty { color: var(--muted); font-size: 0.88rem; padding: 14px 4px; }
+    .bar-bg {
+      width: 90px; height: 7px; background: #1f2937; border-radius: 999px; overflow: hidden; display: inline-block;
+    }
+    .bar-fill { height: 100%; background: var(--blue); border-radius: 999px; }
+    .search {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 6px 10px; font-size: 0.84rem; width: 210px;
+    }
+    .chart-box { position: relative; height: 260px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Nifty 500 Breakout Desk (+20% / -8% / 22d)</h1>
+      <div class="sub" id="subline">Loading...</div>
+    </div>
+    <div class="pill" id="gate-pill">Gate</div>
+  </header>
+
+  <section class="grid-kpi" id="kpi-grid"></section>
+
+  <div class="two-col">
+    <section class="card">
+      <div class="card-head">
+        <h2>What to BUY (Next Session Open)</h2>
+        <span class="badge b-buy" id="buy-count">0</span>
+      </div>
+      <div class="tbl-wrap" id="buy-container"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>What to SELL / Exit Alerts</h2>
+        <span class="badge b-sell" id="sell-count">0</span>
+      </div>
+      <div class="tbl-wrap" id="sell-container"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Live Open Positions (CMP, Target &amp; Stop GTTs)</h2>
+      <span class="pill" id="slot-pill">0 / 6 Slots</span>
+    </div>
+    <div class="tbl-wrap" id="live-container"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Portfolio Equity Curve (MTM NAV)</h2>
+    </div>
+    <div class="chart-box"><canvas id="eqChart"></canvas></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Previous Closed Trades</h2>
+      <input class="search" id="trade-search" type="text" placeholder="Filter symbol or reason..." />
+    </div>
+    <div class="tbl-wrap" id="closed-container"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Top 15 Nifty 500 Watchlist (Latest Close)</h2>
+    </div>
+    <div class="tbl-wrap" id="watch-container"></div>
+  </section>
+</div>
+
+<script>
+const DATA = {"meta": {"as_of_date": "2026-12-02", "generated_at": "2026-12-02 19:03 IST", "max_positions": 6, "horizon": 22, "gate": {"p_hit": 0.22, "pred_mae": -0.095, "min_turnover_cr": 5.0}}, "summary": {"initial_capital": 500000.0, "nav": 500000.0, "total_ret": 0.0, "cash": 500000.0, "invested": 0.0, "utilization": 0.0, "open_slots": 0, "max_positions": 6, "unrealized_pnl": 0.0, "realized_pnl": 0, "closed_trades": 0, "win_rate": 0.0, "profit_factor": 0.0}, "pending_buys": [], "sell_alerts": [], "live_positions": [], "closed_trades": [], "equity_curve": [{"date": "2026-12-02", "nav": 500000.0, "cash": 500000.0, "invested": 0, "open_slots": 0, "utilization": 0.0}], "watchlist": [{"date": "2026-12-02", "symbol": "HFCL", "sector": "Telecommunication", "ref_close": 178.67, "med_to_20_cr": 177.02986, "p_hit": 0.25553533, "pred_mae": -0.108550936, "ev_score": 0.035893958, "cs_rank": 1, "action": "WATCH", "target_ref": 214.40399, "stop_ref": 164.3764}, {"date": "2026-12-02", "symbol": "STLTECH", "sector": "Telecommunication", "ref_close": 674.65, "med_to_20_cr": 177.05605, "p_hit": 0.24031013, "pred_mae": -0.1127596, "ev_score": 0.032619596, "cs_rank": 2, "action": "WATCH", "target_ref": 809.58, "stop_ref": 620.67804}, {"date": "2026-12-02", "symbol": "MTARTECH", "sector": "Capital Goods", "ref_close": 7037.5, "med_to_20_cr": 116.53082, "p_hit": 0.22798379, "pred_mae": -0.106413186, "ev_score": 0.029968668, "cs_rank": 3, "action": "WATCH", "target_ref": 8445.0, "stop_ref": 6474.5}, {"date": "2026-12-02", "symbol": "HEGAM", "sector": "Capital Goods", "ref_close": 376.9, "med_to_20_cr": 76.71183, "p_hit": 0.22622572, "pred_mae": -0.122682534, "ev_score": 0.029590573, "cs_rank": 4, "action": "WATCH", "target_ref": 452.28, "stop_ref": 346.748}, {"date": "2026-12-02", "symbol": "VISL", "sector": "Metals & Mining", "ref_close": 23.86, "med_to_20_cr": 23.30244, "p_hit": 0.2017289, "pred_mae": -0.08440805, "ev_score": 0.02432224, "cs_rank": 5, "action": "WATCH", "target_ref": 28.632, "stop_ref": 21.9512}, {"date": "2026-12-02", "symbol": "PFOCUS", "sector": "Media Entertainment & Publication", "ref_close": 231.37, "med_to_20_cr": 107.08649, "p_hit": 0.19863848, "pred_mae": -0.10839826, "ev_score": 0.023657609, "cs_rank": 6, "action": "WATCH", "target_ref": 277.64398, "stop_ref": 212.8604}, {"date": "2026-12-02", "symbol": "HEGRAPHITE", "sector": "Capital Goods", "ref_close": 557.15, "med_to_20_cr": null, "p_hit": 0.1942513, "pred_mae": -0.10622618, "ev_score": 0.022714093, "cs_rank": 7, "action": "WATCH", "target_ref": 668.58, "stop_ref": 512.578}, {"date": "2026-12-02", "symbol": "WELCORP", "sector": "Capital Goods", "ref_close": 2364.2, "med_to_20_cr": 211.13118, "p_hit": 0.18847504, "pred_mae": -0.08740331, "ev_score": 0.021471838, "cs_rank": 8, "action": "WATCH", "target_ref": 2837.04, "stop_ref": 2175.064}, {"date": "2026-12-02", "symbol": "CLEANMAX", "sector": "Power", "ref_close": 1289.4, "med_to_20_cr": 19.482153, "p_hit": 0.1837757, "pred_mae": -0.09049556, "ev_score": 0.020461185, "cs_rank": 9, "action": "WATCH", "target_ref": 1547.28, "stop_ref": 1186.248}, {"date": "2026-12-02", "symbol": "INOXWIND", "sector": "Capital Goods", "ref_close": 53.3, "med_to_20_cr": 78.52018, "p_hit": 0.18160383, "pred_mae": -0.10596634, "ev_score": 0.019994102, "cs_rank": 10, "action": "WATCH", "target_ref": 63.96, "stop_ref": 49.036}, {"date": "2026-12-02", "symbol": "TTML", "sector": "Telecommunication", "ref_close": 32.11, "med_to_20_cr": 27.916521, "p_hit": 0.18033665, "pred_mae": -0.101978876, "ev_score": 0.019721579, "cs_rank": 11, "action": "WATCH", "target_ref": 38.532, "stop_ref": 29.5412}, {"date": "2026-12-02", "symbol": "NIACL", "sector": "Financial Services", "ref_close": 146.15, "med_to_20_cr": 8.30106, "p_hit": 0.17997871, "pred_mae": -0.08737764, "ev_score": 0.019644601, "cs_rank": 12, "action": "WATCH", "target_ref": 175.37999, "stop_ref": 134.458}, {"date": "2026-12-02", "symbol": "IFCI", "sector": "Financial Services", "ref_close": 55.57, "med_to_20_cr": 65.551285, "p_hit": 0.1772584, "pred_mae": -0.08974338, "ev_score": 0.019059565, "cs_rank": 13, "action": "WATCH", "target_ref": 66.684, "stop_ref": 51.1244}, {"date": "2026-12-02", "symbol": "GALLANTT", "sector": "Capital Goods", "ref_close": 541.6, "med_to_20_cr": 14.09612, "p_hit": 0.17462312, "pred_mae": -0.088117704, "ev_score": 0.018492816, "cs_rank": 14, "action": "WATCH", "target_ref": 649.92, "stop_ref": 498.27197}, {"date": "2026-12-02", "symbol": "ZEEL", "sector": "Media Entertainment & Publication", "ref_close": 66.93, "med_to_20_cr": 109.77854, "p_hit": 0.17137043, "pred_mae": -0.09148318, "ev_score": 0.017793287, "cs_rank": 15, "action": "WATCH", "target_ref": 80.316, "stop_ref": 61.5756}]};
+const inr = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 });
+const num2 = v => Number(v ?? 0).toFixed(2);
+const pct = (v, sign=false) => {
+  const n = Number(v ?? 0) * 100;
+  return (sign && n > 0 ? '+' : '') + n.toFixed(2) + '%';
+};
+const cls = v => Number(v) > 0 ? 'pos' : (Number(v) < 0 ? 'neg' : '');
+
+const S = DATA.summary;
+const M = DATA.meta;
+
+document.getElementById('subline').textContent =
+  `Data as of ${M.as_of_date} • Updated ${M.generated_at}`;
+document.getElementById('gate-pill').textContent =
+  `Gate: p_hit >= ${(M.gate.p_hit*100).toFixed(0)}% | MAE >= ${(M.gate.pred_mae*100).toFixed(1)}% | TO >= ₹${M.gate.min_turnover_cr} Cr`;
+
+const kpis = [
+  { label: 'Portfolio NAV', val: inr.format(S.nav), meta: `Total: ${pct(S.total_ret, true)}`, c: cls(S.total_ret) },
+  { label: 'Unrealized P&L', val: inr.format(S.unrealized_pnl), meta: `${S.open_slots} / ${S.max_positions} open slots`, c: cls(S.unrealized_pnl) },
+  { label: 'Realized P&L', val: inr.format(S.realized_pnl), meta: `${S.closed_trades} closed trades`, c: cls(S.realized_pnl) },
+  { label: 'Win Rate / PF', val: `${(S.win_rate*100).toFixed(1)}%`, meta: `Profit Factor: ${S.profit_factor.toFixed(2)}`, c: '' },
+  { label: 'Invested', val: inr.format(S.invested), meta: `Utilization: ${(S.utilization*100).toFixed(1)}%`, c: '' },
+  { label: 'Free Cash', val: inr.format(S.cash), meta: `Start: ${inr.format(S.initial_capital)}`, c: '' },
+];
+document.getElementById('kpi-grid').innerHTML = kpis.map(k => `
+  <div class="kpi">
+    <div class="label">${k.label}</div>
+    <div class="val ${k.c}">${k.val}</div>
+    <div class="meta">${k.meta}</div>
+  </div>
+`).join('');
+
+document.getElementById('buy-count').textContent = `${DATA.pending_buys.length} BUY`;
+if (!DATA.pending_buys.length) {
+  document.getElementById('buy-container').innerHTML =
+    '<div class="empty">No BUY orders queued for next morning. Stay in cash / liquid ETF.</div>';
+} else {
+  document.getElementById('buy-container').innerHTML = `
+    <table>
+      <thead><tr><th>Symbol</th><th>Est Qty</th><th>CMP (₹)</th><th>Target (+20%)</th><th>Stop (-8%)</th><th>Alloc</th><th>p_hit</th></tr></thead>
+      <tbody>
+        ${DATA.pending_buys.map(b => `
+          <tr>
+            <td><strong>${b.symbol}</strong><br><span class="sub">${b.sector}</span></td>
+            <td>${b.est_qty}</td>
+            <td>${num2(b.ref_close)}</td>
+            <td class="pos">${num2(b.target_ref)}</td>
+            <td class="neg">${num2(b.stop_ref)}</td>
+            <td>${inr.format(b.alloc_cash)}</td>
+            <td>${pct(b.p_hit)}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
+document.getElementById('sell-count').textContent = `${DATA.sell_alerts.length} ALERTS`;
+if (!DATA.sell_alerts.length) {
+  document.getElementById('sell-container').innerHTML =
+    '<div class="empty">No immediate sell alerts. Maintain active GTT Target &amp; Stop orders below.</div>';
+} else {
+  document.getElementById('sell-container').innerHTML = `
+    <table>
+      <thead><tr><th>Symbol</th><th class="l">Status</th><th>Qty</th><th>CMP (₹)</th><th class="l">Action Note</th></tr></thead>
+      <tbody>
+        ${DATA.sell_alerts.map(a => `
+          <tr>
+            <td><strong>${a.symbol}</strong></td>
+            <td class="l"><span class="badge ${a.type.includes('TARGET') ? 'b-buy' : (a.type.includes('STOP') ? 'b-sell' : 'b-warn')}">${a.type}</span></td>
+            <td>${a.qty}</td>
+            <td>${num2(a.cmp)}</td>
+            <td class="l">${a.note}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
+document.getElementById('slot-pill').textContent = `${S.open_slots} / ${S.max_positions} Slots Active`;
+if (!DATA.live_positions.length) {
+  document.getElementById('live-container').innerHTML = '<div class="empty">No open positions currently held.</div>';
+} else {
+  document.getElementById('live-container').innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>Symbol</th><th>Entry Date</th><th>Days</th><th>Qty</th><th>Entry (₹)</th>
+          <th>CMP (₹)</th><th>P&amp;L (₹)</th><th>P&amp;L %</th><th>Stop (₹)</th><th>Target (₹)</th><th>Progress</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${DATA.live_positions.map(p => {
+          const span = Math.max(0.01, p.target_px - p.stop_px);
+          const prog = Math.max(0, Math.min(100, ((p.cmp - p.stop_px) / span) * 100));
+          return `
+            <tr>
+              <td><strong>${p.symbol}</strong><br><span class="sub">${p.sector}</span></td>
+              <td>${p.entry_date}</td>
+              <td>${p.days_held}/${p.horizon}</td>
+              <td>${p.qty}</td>
+              <td>${num2(p.entry_px)}</td>
+              <td><strong>${num2(p.cmp)}</strong></td>
+              <td class="${cls(p.unrealized_pnl)}">${inr.format(p.unrealized_pnl)}</td>
+              <td class="${cls(p.unrealized_ret)}">${pct(p.unrealized_ret, true)}</td>
+              <td class="neg">${num2(p.stop_px)} <span class="sub">(-${(p.to_stop_pct*100).toFixed(1)}%)</span></td>
+              <td class="pos">${num2(p.target_px)} <span class="sub">(+${(p.to_target_pct*100).toFixed(1)}%)</span></td>
+              <td><div class="bar-bg"><div class="bar-fill" style="width:${prog.toFixed(0)}%"></div></div></td>
+            </tr>`;
+        }).join('')}
+      </tbody>
+    </table>`;
+}
+
+new Chart(document.getElementById('eqChart'), {
+  type: 'line',
+  data: {
+    labels: DATA.equity_curve.map(r => r.date),
+    datasets: [{
+      label: 'Portfolio NAV (₹)',
+      data: DATA.equity_curve.map(r => r.nav),
+      borderColor: '#10b981',
+      backgroundColor: 'rgba(16,185,129,0.12)',
+      borderWidth: 2,
+      pointRadius: DATA.equity_curve.length < 20 ? 3 : 0,
+      fill: true,
+      tension: 0.15
+    }]
+  },
+  options: {
+    responsive: true,
+    maintainAspectRatio: false,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { ticks: { color: '#8b9bb4', maxTicksLimit: 10 }, grid: { color: 'rgba(255,255,255,0.04)' } },
+      y: { ticks: { color: '#8b9bb4', callback: v => inr.format(v) }, grid: { color: 'rgba(255,255,255,0.06)' } }
+    }
+  }
+});
+
+function renderClosed(filter='') {
+  const q = filter.trim().toLowerCase();
+  const rows = DATA.closed_trades.filter(t =>
+    !q || String(t.symbol).toLowerCase().includes(q) || String(t.exit_reason).toLowerCase().includes(q)
+  );
+  if (!rows.length) {
+    document.getElementById('closed-container').innerHTML = '<div class="empty">No closed trades recorded yet.</div>';
+    return;
+  }
+  document.getElementById('closed-container').innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>Symbol</th><th>Entry Date</th><th>Exit Date</th><th>Days</th><th>Qty</th>
+          <th>Entry (₹)</th><th>Exit (₹)</th><th class="l">Reason</th><th>Net Ret</th><th>Net P&amp;L (₹)</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map(t => {
+          const rsn = String(t.exit_reason || '').toUpperCase();
+          const bCls = rsn.includes('TARGET') ? 'b-buy' : (rsn.includes('STOP') ? 'b-sell' : 'b-muted');
+          return `
+            <tr>
+              <td><strong>${t.symbol}</strong></td>
+              <td>${t.entry_date}</td>
+              <td>${t.exit_date}</td>
+              <td>${t.days_held}</td>
+              <td>${t.qty}</td>
+              <td>${num2(t.entry_px)}</td>
+              <td>${num2(t.exit_px)}</td>
+              <td class="l"><span class="badge ${bCls}">${rsn}</span></td>
+              <td class="${cls(t.net_ret)}">${pct(t.net_ret, true)}</td>
+              <td class="${cls(t.net_pnl)}">${inr.format(t.net_pnl)}</td>
+            </tr>`;
+        }).join('')}
+      </tbody>
+    </table>`;
+}
+renderClosed();
+document.getElementById('trade-search').addEventListener('input', e => renderClosed(e.target.value));
+
+if (!DATA.watchlist.length) {
+  document.getElementById('watch-container').innerHTML = '<div class="empty">No latest_signals.csv found.</div>';
+} else {
+  document.getElementById('watch-container').innerHTML = `
+    <table>
+      <thead>
+        <tr><th>Rank</th><th>Symbol</th><th class="l">Action</th><th>CMP (₹)</th><th>p_hit</th><th>Pred MAE</th><th>Net EV</th><th>20d TO (₹ Cr)</th></tr>
+      </thead>
+      <tbody>
+        ${DATA.watchlist.map(w => `
+          <tr>
+            <td>${w.cs_rank}</td>
+            <td><strong>${w.symbol}</strong></td>
+            <td class="l"><span class="badge ${w.action === 'BUY_NEXT_OPEN' ? 'b-buy' : 'b-muted'}">${w.action}</span></td>
+            <td>${num2(w.ref_close)}</td>
+            <td>${pct(w.p_hit)}</td>
+            <td class="${Number(w.pred_mae) < M.gate.pred_mae ? 'neg' : ''}">${pct(w.pred_mae)}</td>
+            <td class="${cls(w.ev_score)}">${pct(w.ev_score, true)}</td>
+            <td>${w.med_to_20_cr != null && !isNaN(w.med_to_20_cr) ? Number(w.med_to_20_cr).toFixed(1) : '—'}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+</script>
+</body>
+</html>
