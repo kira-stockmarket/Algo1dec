@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       symbols:
-        description: "Comma-separated symbols (e.g. RELIANCE) or leave blank for all 100"
+        description: "Comma-separated symbols (e.g. RELIANCE,TCS) or leave blank for all 100"
         required: false
-        default: "RELIANCE"
+        default: ""
         type: string
       target_features:
         description: "Final feature count (200-400)"
