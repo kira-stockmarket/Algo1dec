@@ -1,51 +1,43 @@
-# Step 4A Dual-Sleeve Backtest: 22d ML Baseline + V3 Momentum Leaders
-- **Runtime:** 19.1s | **Capital:** ₹500,000 | **Slippage:** 15 bps/side (~0.54% RT)
-- **Sleeve A (ML 22d):** 6 slots, `p_hit >= 0.22`, `EV > 0`, `pred_mae >= -9.5%`, `TO >= ₹5 Cr`, `+20%` target / `-8%` stop / `22d` exit
-- **Sleeve B (Momentum V3):** 10 slots, `Nifty > 50 DMA`, `>= 250d` listed, `Close > 50 & 200 DMA`, `within 20% of 52W High`, `TO >= ₹10 Cr`, `-8%` stop / `50 DMA` trail
+# Step 4A Final Anti-Churn A/B Test (50/50 Dual-Sleeve)
+- **Runtime:** 10.2s | **Capital:** ₹500,000 (₹2.5L ML 22d + ₹2.5L Mom V3) | **Slippage:** 15 bps/side
+- **Filters Tested on Sleeve B (Mom V3):**
+  - **15d Loss Cooldown:** Skip re-entering any symbol for 15 trading sessions after a losing exit.
+  - **50 DMA Extension Band (`1.03x–1.22x`):** Avoid buying stocks hugging the 50 DMA (`<3%` above) or parabolic spikes (`>22%` above).
+  - **2-Day / -2% 50 DMA Exit:** Exit only after 2 consecutive closes `< 50 DMA` OR a single close `<= -2%` below 50 DMA (hard `-8%` stop unchanged).
 
-## 1. True Out-of-Sample Holdout (2025-04-27 to 2026-12-02)
-| Allocation | Trades | Win% | Avg Ret | PF | Gap SL | CAGR | Sharpe | Sortino | Calmar | Max DD | DD Trough | Util | Nifty CAGR |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
-| 1. 100% ML Baseline (22d, 6 Slots, -8% SL) | 64 | 54.7% | 4.76% | 2.36 | 0 | 36.1% | 2.02 | 2.73 | 4.23 | **-8.6%** | 2026-03-30 | 32.5% | 3.5% |
-| 2. 70% ML Baseline / 30% Momentum V3 | 157 | 42.7% | 6.10% | 2.51 | 1 | 41.5% | 2.52 | 3.94 | 5.68 | **-7.3%** | 2026-03-30 | 46.7% | 3.5% |
-| 3. 50% ML Baseline / 50% Momentum V3 (Dual-Sleeve) | 155 | 42.6% | 6.11% | 2.59 | 1 | 44.5% | 2.58 | 4.10 | 5.55 | **-8.0%** | 2026-03-30 | 56.5% | 3.5% |
-| 4. 30% ML Baseline / 70% Momentum V3 | 154 | 44.8% | 6.41% | 2.70 | 0 | 49.7% | 2.52 | 3.96 | 5.57 | **-8.9%** | 2026-03-23 | 67.3% | 3.5% |
-| 5. 0% ML / 100% Momentum V3 (10 Slots, -8% SL, 50DMA) | 92 | 37.0% | 7.10% | 2.97 | 1 | 54.9% | 2.24 | 3.43 | 4.64 | **-11.8%** | 2026-03-23 | 82.0% | 3.5% |
-| 6. 50/50 Dual-Sleeve + 6% Liquid ETF on Cash | 156 | 42.3% | 6.04% | 2.60 | 1 | 48.0% | 2.75 | 4.38 | 6.63 | **-7.2%** | 2026-03-30 | 56.2% | 3.5% |
+## 1. True Out-of-Sample Holdout — Combined 50/50 Dual-Sleeve (2025-04-27 to 2026-12-02)
+| Variant | Trades | Losses | Win% | Avg Win | Avg Loss | PF | CAGR | Sharpe | Calmar | Max DD | Util |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1. Current Baseline (No Filters) | 155 | 89 | 42.6% | +23.41% | -6.72% | 2.59 | 44.5% | 2.58 | 5.55 | **-8.0%** | 56.5% |
+| 2. + 15d Loss Cooldown | 164 | 94 | 42.7% | +22.70% | -6.83% | 2.35 | 42.9% | 2.50 | 5.10 | **-8.4%** | 56.4% |
+| 3. + 50DMA Band (1.03x–1.22x) | 155 | 87 | 43.9% | +17.65% | -6.68% | 2.10 | 31.6% | 2.25 | 4.22 | **-7.5%** | 54.4% |
+| 4. + 2-Day / -2% 50DMA Exit | 153 | 89 | 41.8% | +24.46% | -6.99% | 2.40 | 42.4% | 2.51 | 5.46 | **-7.8%** | 56.5% |
+| 5. Cooldown + 50DMA Band | 156 | 86 | 44.9% | +17.37% | -6.85% | 2.09 | 31.4% | 2.24 | 4.13 | **-7.6%** | 54.4% |
+| 6. Cooldown + 2-Day 50DMA Exit | 155 | 92 | 40.6% | +24.39% | -7.01% | 2.27 | 40.9% | 2.45 | 4.88 | **-8.4%** | 56.0% |
+| 7. 50DMA Band + 2-Day 50DMA Exit | 151 | 88 | 41.7% | +19.13% | -7.03% | 2.04 | 31.1% | 2.16 | 3.99 | **-7.8%** | 55.0% |
+| 8. All 3 Combined | 143 | 79 | 44.8% | +19.66% | -6.94% | 2.28 | 34.6% | 2.34 | 4.31 | **-8.0%** | 55.6% |
 
-## 2. Full 7-Year Window (2020-01-01 to 2026-12-02)
-_Note: Sleeve A (ML 22d) is in-sample before 2025-04-27; Sleeve B (Momentum V3) is 100% out-of-sample across all 7 years._
-| Allocation | Trades | Win% | Avg Ret | PF | Gap SL | CAGR | Sharpe | Sortino | Calmar | Max DD | DD Trough | Util | Nifty CAGR |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
-| 1. 100% ML Baseline (22d, 6 Slots, -8% SL) | 539 | 54.7% | 5.44% | 2.41 | 17 | 92.3% | 2.95 | 3.87 | 5.02 | **-18.4%** | 2020-05-22 | 59.4% | 11.6% |
-| 2. 70% ML Baseline / 30% Momentum V3 | 980 | 44.9% | 5.69% | 2.37 | 38 | 83.3% | 2.96 | 3.94 | 5.92 | **-14.1%** | 2020-05-22 | 60.9% | 11.6% |
-| 3. 50% ML Baseline / 50% Momentum V3 (Dual-Sleeve) | 979 | 44.9% | 5.72% | 2.33 | 38 | 75.4% | 2.90 | 3.81 | 4.90 | **-15.4%** | 2022-02-24 | 62.3% | 11.6% |
-| 4. 30% ML Baseline / 70% Momentum V3 | 981 | 44.9% | 5.69% | 2.25 | 38 | 64.7% | 2.69 | 3.45 | 3.14 | **-20.6%** | 2022-02-24 | 64.4% | 11.6% |
-| 5. 0% ML / 100% Momentum V3 (10 Slots, -8% SL, 50DMA) | 444 | 32.0% | 5.84% | 1.64 | 21 | 30.7% | 1.33 | 1.60 | 0.66 | **-46.7%** | 2025-05-08 | 77.1% | 11.6% |
-| 6. 50/50 Dual-Sleeve + 6% Liquid ETF on Cash | 979 | 44.9% | 5.73% | 2.34 | 37 | 79.5% | 3.01 | 3.92 | 5.32 | **-14.9%** | 2022-02-24 | 62.2% | 11.6% |
+## 2. Full 7-Year 100% Out-of-Sample — Mom V3 Sleeve Alone (2020-01-01 to 2026-12-02)
+_Primary anti-overfitting check: a filter should improve or hold 7-year OOS Calmar/Sharpe, not just 2026._
+| Variant | Trades | Losses | Win% | Avg Win | Avg Loss | PF | CAGR | Sharpe | Calmar | Max DD | Util |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1. Current Baseline (No Filters) | 440 | 295 | 33.0% | +33.34% | -7.33% | 1.69 | 31.5% | 1.36 | 0.68 | **-46.5%** | 77.1% |
+| 2. + 15d Loss Cooldown | 428 | 283 | 33.9% | +30.25% | -7.25% | 1.62 | 28.6% | 1.26 | 0.67 | **-42.7%** | 77.3% |
+| 3. + 50DMA Band (1.03x–1.22x) | 415 | 276 | 33.5% | +30.83% | -6.88% | 1.65 | 28.5% | 1.36 | 0.77 | **-36.9%** | 76.1% |
+| 4. + 2-Day / -2% 50DMA Exit | 386 | 258 | 33.2% | +40.19% | -7.44% | 1.90 | 40.4% | 1.61 | 1.05 | **-38.5%** | 79.8% |
+| 5. Cooldown + 50DMA Band | 408 | 265 | 35.0% | +28.26% | -6.71% | 1.69 | 27.9% | 1.33 | 0.84 | **-33.3%** | 76.2% |
+| 6. Cooldown + 2-Day 50DMA Exit | 370 | 239 | 35.4% | +37.05% | -7.42% | 1.97 | 38.7% | 1.59 | 1.09 | **-35.6%** | 79.3% |
+| 7. 50DMA Band + 2-Day 50DMA Exit | 370 | 246 | 33.5% | +36.58% | -7.01% | 1.77 | 32.3% | 1.51 | 0.98 | **-33.0%** | 77.5% |
+| 8. All 3 Combined | 361 | 231 | 36.0% | +35.01% | -7.28% | 1.90 | 32.7% | 1.52 | 0.96 | **-34.2%** | 78.1% |
 
-## 3. Year-by-Year MTM Performance — 50/50 Dual-Sleeve
-| Year | Start NAV (₹) | End NAV (₹) | Yearly Return | Intra-Year Max DD | Avg Util |
-|---:|---:|---:|---:|---:|---:|
-| 2020 | ₹500,000 | ₹1,038,024 | +107.6% | -11.1% | 76.2% |
-| 2021 | ₹1,067,302 | ₹2,170,616 | +103.4% | -11.7% | 85.4% |
-| 2022 | ₹2,184,957 | ₹2,548,233 | +16.6% | -15.4% | 56.9% |
-| 2023 | ₹2,545,946 | ₹5,916,579 | +132.4% | -6.5% | 63.8% |
-| 2024 | ₹6,000,573 | ₹11,475,557 | +91.2% | -13.1% | 70.3% |
-| 2025 | ₹11,482,101 | ₹17,440,908 | +51.9% | -8.4% | 56.5% |
-| 2026 | ₹17,451,170 | ₹22,665,571 | +29.9% | -6.6% | 23.0% |
-
-## 4. Open Positions in 50/50 Dual-Sleeve (as of 2026-12-02)
-| Sleeve | Entry Date | Symbol | Sector | Days | Entry (₹) | CMP (₹) | Stop (₹) | Unrealized |
-|---|---|---|---|---:|---:|---:|---:|---:|
-| ML 22d | 2026-11-19 | **VISL** | Metals & Mining | 9 | 24.20 | 23.86 | 22.26 | -1.40% |
-| Mom V3 | 2026-07-28 | **LAURUSLABS** | Healthcare | 87 | 1712.27 | 2571.40 | 1575.29 | +50.17% |
-| Mom V3 | 2026-11-03 | **CUPID** | Fast Moving Consumer Goods | 20 | 344.90 | 431.15 | 317.31 | +25.01% |
-| Mom V3 | 2026-11-03 | **WELSPUNLIV** | Textiles | 20 | 245.00 | 288.75 | 225.40 | +17.86% |
-| Mom V3 | 2026-11-03 | **DIVISLAB** | Healthcare | 20 | 9965.00 | 12450.00 | 9167.80 | +24.94% |
-| Mom V3 | 2026-11-03 | **ATHERENERG** | Automobile and Auto Components | 20 | 1774.60 | 1950.00 | 1632.63 | +9.88% |
-| Mom V3 | 2026-11-03 | **COFORGE** | Information Technology | 20 | 2104.90 | 2063.00 | 1936.51 | -1.99% |
-| Mom V3 | 2026-11-03 | **PVRINOX** | Media Entertainment & Publication | 20 | 1520.00 | 1669.90 | 1398.40 | +9.86% |
-| Mom V3 | 2026-11-03 | **PTCIL** | Capital Goods | 20 | 24500.00 | 26465.00 | 22540.00 | +8.02% |
-| Mom V3 | 2026-11-03 | **SANSERA** | Automobile and Auto Components | 20 | 4167.00 | 5003.20 | 3833.64 | +20.07% |
-| Mom V3 | 2026-11-11 | **SHYAMMETL** | Capital Goods | 15 | 1324.70 | 1360.40 | 1218.72 | +2.69% |
+## 3. 2026 YTD Audit — Mom V3 Sleeve Alone (2026-01-01 to 2026-12-02)
+| Variant | Trades | Losses | Win% | Avg Win | Avg Loss | PF | CAGR | Sharpe | Calmar | Max DD | Util |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1. Current Baseline (No Filters) | 45 | 29 | 35.6% | +37.67% | -6.49% | 3.10 | 69.3% | 2.49 | 6.91 | **-10.0%** | 74.4% |
+| 2. + 15d Loss Cooldown | 49 | 33 | 32.6% | +37.89% | -7.16% | 2.58 | 67.8% | 2.43 | 6.51 | **-10.4%** | 75.7% |
+| 3. + 50DMA Band (1.03x–1.22x) | 49 | 34 | 30.6% | +23.40% | -6.82% | 1.38 | 25.2% | 1.38 | 2.03 | **-12.4%** | 73.1% |
+| 4. + 2-Day / -2% 50DMA Exit | 43 | 26 | 39.5% | +36.64% | -7.54% | 2.90 | 72.2% | 2.53 | 6.87 | **-10.5%** | 77.3% |
+| 5. Cooldown + 50DMA Band | 48 | 31 | 35.4% | +21.57% | -6.98% | 1.51 | 28.8% | 1.56 | 2.57 | **-11.2%** | 74.1% |
+| 6. Cooldown + 2-Day 50DMA Exit | 45 | 29 | 35.6% | +38.52% | -8.10% | 2.38 | 66.4% | 2.37 | 6.42 | **-10.3%** | 77.7% |
+| 7. 50DMA Band + 2-Day 50DMA Exit | 46 | 32 | 30.4% | +26.59% | -7.93% | 1.37 | 27.3% | 1.43 | 2.53 | **-10.8%** | 76.2% |
+| 8. All 3 Combined | 43 | 28 | 34.9% | +23.86% | -7.73% | 1.53 | 28.8% | 1.57 | 2.69 | **-10.7%** | 75.5% |
