@@ -8,6 +8,7 @@ import pandas as pd
 
 SIGNALS_PARQUET = Path("data/signals/daily_signals.parquet")
 RAW_STOCKS_DIR = Path("data/raw/stocks")
+BENCHMARK_PARQUET = Path("data/raw/nifty_benchmark.parquet")
 STEP4_CONFIG = Path("artifacts/step4_config.json")
 STEP3_CONFIG = Path("artifacts/step3_config.json")
 
@@ -16,8 +17,6 @@ STATE_JSON = PORTFOLIO_DIR / "portfolio_state.json"
 LEDGER_CSV = PORTFOLIO_DIR / "trade_ledger.csv"
 EQUITY_CSV = PORTFOLIO_DIR / "equity_curve.csv"
 ARTIFACTS_DIR = Path("artifacts")
-
-_OHLC_CACHE: dict[str, dict[pd.Timestamp, tuple[float, float, float, float]]] = {}
 
 
 def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
@@ -41,60 +40,154 @@ def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.93) -
     return stt + exch_sebi + gst + (slippage * notional) + dp_charge
 
 
-def get_bar(symbol: str, dt: pd.Timestamp) -> tuple[float, float, float, float] | None:
-    if symbol not in _OHLC_CACHE:
-        p = RAW_STOCKS_DIR / f"{symbol}.parquet"
-        if not p.exists():
-            _OHLC_CACHE[symbol] = {}
-        else:
-            df = normalize_dates(pd.read_parquet(p, columns=["date", "open", "high", "low", "close"]))
-            df = df.drop_duplicates("date", keep="last")
-            _OHLC_CACHE[symbol] = {
-                row.date: (float(row.open), float(row.high), float(row.low), float(row.close))
-                for row in df.itertuples(index=False)
-                if np.isfinite(row.open) and row.open > 0 and np.isfinite(row.close) and row.close > 0
-            }
-    return _OHLC_CACHE[symbol].get(dt)
-
-
 def load_config(capital_override: float | None = None) -> dict:
-    if STEP4_CONFIG.exists():
-        cfg = json.loads(STEP4_CONFIG.read_text())
-    elif STEP3_CONFIG.exists():
-        s3 = json.loads(STEP3_CONFIG.read_text())
-        cfg = {
-            "initial_capital": 500_000.0,
-            "max_positions": int(s3.get("max_positions", 6)),
-            "max_per_sector": int(s3.get("max_per_sector", 2)),
-            "prob_threshold": float(s3["selected_threshold"]),
-            "max_mae_limit": float(s3["max_mae_limit"]),
-            "min_turnover_cr": float(s3["min_turnover_cr"]),
-            "target_pct": float(s3["target_pct"]),
-            "stop_pct": float(s3["stop_pct"]),
-            "horizon_sessions": int(s3["horizon_sessions"]),
-            "slippage_one_way": 0.0015,
-            "dp_charge": 15.93,
-            "trail_breakeven_at": None,
-            "inverse_mae_sizing": False,
-        }
-    else:
-        raise FileNotFoundError("Missing step4_config.json and step3_config.json.")
+    s3 = json.loads(STEP3_CONFIG.read_text()) if STEP3_CONFIG.exists() else {}
+    s4 = json.loads(STEP4_CONFIG.read_text()) if STEP4_CONFIG.exists() else {}
 
+    cfg = {
+        "strategy": "dual_sleeve_50_50",
+        "initial_capital": float(s4.get("initial_capital", 500_000.0)),
+        "ml_weight": 0.50,
+        "mom_weight": 0.50,
+        # Sleeve A: ML 22d
+        "ml_max_positions": 6,
+        "ml_max_per_sector": 2,
+        "prob_threshold": float(s4.get("prob_threshold", s3.get("selected_threshold", 0.22))),
+        "max_mae_limit": float(s4.get("max_mae_limit", s3.get("max_mae_limit", -0.095))),
+        "min_turnover_cr_ml": float(s4.get("min_turnover_cr", s3.get("min_turnover_cr", 5.0))),
+        "target_pct": float(s4.get("target_pct", s3.get("target_pct", 0.20))),
+        "stop_pct_ml": float(s4.get("stop_pct", s3.get("stop_pct", 0.08))),
+        "horizon_sessions": int(s4.get("horizon_sessions", s3.get("horizon_sessions", 22))),
+        # Sleeve B: Momentum Leaders V3
+        "mom_max_positions": 10,
+        "mom_max_per_sector": 2,
+        "stop_pct_mom": 0.08,
+        "min_turnover_cr_mom": 10.0,
+        # Execution costs
+        "slippage_one_way": float(s4.get("slippage_one_way", 0.0015)),
+        "dp_charge": float(s4.get("dp_charge", 15.93)),
+    }
     if capital_override is not None:
         cfg["initial_capital"] = float(capital_override)
     return cfg
 
 
+def load_market_data(
+    symbols: list[str],
+    sector_map: dict[str, str],
+    dates_needed: set[pd.Timestamp],
+) -> tuple[
+    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
+    dict[pd.Timestamp, pd.DataFrame],
+]:
+    """
+    Loads raw OHLCV for all symbols and precomputes:
+      - ohlc_map[sym][dt] = (open, high, low, close, sma50)
+      - mom_by_date[dt]   = Quality Leaders ranked by risk-adjusted 3M/6M momentum
+    """
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]] = {}
+    mom_chunks: list[pd.DataFrame] = []
+    min_dt = min(dates_needed)
+
+    for sym in symbols:
+        p = RAW_STOCKS_DIR / f"{sym}.parquet"
+        if not p.exists():
+            continue
+
+        df = pd.read_parquet(p)
+        cols_lower = {c.lower(): c for c in df.columns}
+        req = ["date", "open", "high", "low", "close"]
+        if any(k not in cols_lower for k in req):
+            continue
+
+        rename_map = {cols_lower[k]: k for k in req}
+        has_vol = "volume" in cols_lower
+        if has_vol:
+            rename_map[cols_lower["volume"]] = "volume"
+
+        df = df[list(rename_map.keys())].rename(columns=rename_map)
+        df = normalize_dates(df).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+        if df.empty:
+            continue
+
+        close = df["close"].astype(float)
+        high = df["high"].astype(float)
+
+        sma50 = close.rolling(50, min_periods=50).mean()
+        sma200 = close.rolling(200, min_periods=200).mean()
+        high252 = high.rolling(252, min_periods=200).max()
+        sessions = np.arange(1, len(df) + 1)
+
+        ret_3m = close.pct_change(63)
+        ret_6m = close.pct_change(126)
+        vol_6m = close.pct_change().rolling(126, min_periods=100).std() * np.sqrt(252.0)
+        mom_score = (0.5 * ret_6m + 0.5 * ret_3m) / (vol_6m + 0.05)
+
+        if has_vol:
+            med_to_20_cr = (close * df["volume"].astype(float)).rolling(20, min_periods=10).median() / 1e7
+        else:
+            med_to_20_cr = pd.Series(np.nan, index=df.index)
+
+        is_leader = (
+            (sessions >= 250)
+            & (close > sma50)
+            & (close > sma200)
+            & (close >= 0.80 * high252)
+            & (ret_6m > 0.0)
+        )
+
+        df["sma50"] = sma50
+        df["is_leader"] = is_leader.fillna(False)
+        df["mom_score"] = mom_score
+        df["med_to_20_cr"] = med_to_20_cr
+
+        sub = df.loc[df["date"] >= min_dt]
+        if sub.empty:
+            continue
+
+        ohlc_map[sym] = {
+            row.date: (
+                float(row.open),
+                float(row.high),
+                float(row.low),
+                float(row.close),
+                float(row.sma50) if np.isfinite(row.sma50) else np.nan,
+            )
+            for row in sub.itertuples(index=False)
+            if np.isfinite(row.open) and row.open > 0 and np.isfinite(row.close) and row.close > 0
+        }
+
+        lead_sub = sub.loc[
+            sub["date"].isin(dates_needed) & sub["is_leader"] & np.isfinite(sub["mom_score"]),
+            ["date", "close", "sma50", "mom_score", "med_to_20_cr"],
+        ].copy()
+        if not lead_sub.empty:
+            lead_sub["symbol"] = sym
+            lead_sub["sector"] = sector_map.get(sym, "Unknown")
+            mom_chunks.append(lead_sub)
+
+    if mom_chunks:
+        all_mom = pd.concat(mom_chunks, ignore_index=True)
+        mom_by_date = {
+            dt: grp.sort_values("mom_score", ascending=False)
+            for dt, grp in all_mom.groupby("date")
+        }
+    else:
+        mom_by_date = {}
+
+    return ohlc_map, mom_by_date
+
+
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 4B: Daily Paper-Trading Portfolio Tracker & Order Sheet.")
+    parser = argparse.ArgumentParser(description="Step 4B: Dual-Sleeve (50% ML 22d + 50% Momentum V3) Daily Tracker.")
     parser.add_argument("--reset", action="store_true", help="Reset paper-trading ledger to fresh starting capital.")
     parser.add_argument("--capital", type=float, default=None)
     parser.add_argument(
         "--start-date",
         type=str,
         default=None,
-        help="Optional replay start date (YYYY-MM-DD, used with --reset, e.g. 2026-10-01).",
+        help="Optional replay start date (YYYY-MM-DD, used with --reset, e.g. 2026-01-01).",
     )
     args = parser.parse_args()
 
@@ -102,15 +195,38 @@ def main() -> None:
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
     cfg = load_config(args.capital)
+    STEP4_CONFIG.write_text(json.dumps(cfg, indent=2))
+
     signals_df = normalize_dates(pd.read_parquet(SIGNALS_PARQUET))
+    benchmark_df = normalize_dates(pd.read_parquet(BENCHMARK_PARQUET)).sort_values("date").reset_index(drop=True)
+    benchmark_df["sma50"] = benchmark_df["close"].rolling(50, min_periods=50).mean()
+    nifty_above_50 = set(benchmark_df.loc[benchmark_df["close"] > benchmark_df["sma50"], "date"])
+
     all_sig_dates = sorted(signals_df["date"].unique())
     latest_date = all_sig_dates[-1]
 
-    if args.reset or not STATE_JSON.exists():
+    # Auto-reset if upgrading from legacy single-sleeve state without dual-sleeve keys
+    need_init = args.reset or not STATE_JSON.exists()
+    if not need_init:
+        existing = json.loads(STATE_JSON.read_text())
+        if "cash_ml" not in existing or "cash_mom" not in existing:
+            print("Legacy single-sleeve portfolio_state.json detected — initializing Dual-Sleeve state.", flush=True)
+            need_init = True
+
+    if need_init:
+        init_cap = float(cfg["initial_capital"])
+        ml_cap = round(init_cap * float(cfg["ml_weight"]), 2)
+        mom_cap = round(init_cap - ml_cap, 2)
         state = {
-            "initial_capital": cfg["initial_capital"],
-            "cash": cfg["initial_capital"],
+            "strategy": cfg["strategy"],
+            "initial_capital": init_cap,
+            "initial_capital_ml": ml_cap,
+            "initial_capital_mom": mom_cap,
+            "cash": init_cap,
+            "cash_ml": ml_cap,
+            "cash_mom": mom_cap,
             "last_processed_date": None,
+            "nifty_above_50": False,
             "open_positions": [],
             "pending_buys": [],
         }
@@ -120,57 +236,77 @@ def main() -> None:
             if not dates_to_process:
                 dates_to_process = [latest_date]
             print(
-                f"Replaying {len(dates_to_process)} session(s) from {dates_to_process[0].date()} to {dates_to_process[-1].date()}...",
+                f"Replaying Dual-Sleeve across {len(dates_to_process)} session(s) "
+                f"from {dates_to_process[0].date()} to {dates_to_process[-1].date()}...",
                 flush=True,
             )
         else:
             dates_to_process = [latest_date]
 
-        if args.reset:
-            for f in (LEDGER_CSV, EQUITY_CSV):
-                if f.exists():
-                    f.unlink()
+        for f in (LEDGER_CSV, EQUITY_CSV):
+            if f.exists():
+                f.unlink()
     else:
         state = json.loads(STATE_JSON.read_text())
         last_dt = pd.Timestamp(state["last_processed_date"]) if state["last_processed_date"] else None
         dates_to_process = [d for d in all_sig_dates if last_dt is None or d > last_dt]
 
-    new_closed: list[dict] = []
-    new_equity: list[dict] = []
+    if not dates_to_process:
+        print(f"Already up to date as of {state['last_processed_date']}.", flush=True)
+        return
 
-    slip = float(cfg["slippage_one_way"])
-    dp_charge = float(cfg["dp_charge"])
-    target_pct = float(cfg["target_pct"])
-    stop_pct = float(cfg["stop_pct"])
-    horizon = int(cfg["horizon_sessions"])
-    trail_be = cfg.get("trail_breakeven_at")
+    sector_map = (
+        signals_df.drop_duplicates("symbol", keep="last")
+        .set_index("symbol")["sector"]
+        .to_dict()
+    )
+    symbols = sorted(signals_df["symbol"].unique())
+    ohlc_map, mom_by_date = load_market_data(symbols, sector_map, set(dates_to_process))
 
     sig_by_date = {
         dt: grp.sort_values("ev_score", ascending=False)
         for dt, grp in signals_df.loc[signals_df["date"].isin(dates_to_process)].groupby("date")
     }
 
+    slip = float(cfg["slippage_one_way"])
+    dp_charge = float(cfg["dp_charge"])
+    target_pct = float(cfg["target_pct"])
+    stop_pct_ml = float(cfg["stop_pct_ml"])
+    stop_pct_mom = float(cfg["stop_pct_mom"])
+    horizon = int(cfg["horizon_sessions"])
+
+    new_closed: list[dict] = []
+    new_equity: list[dict] = []
+
     for dt in dates_to_process:
         dt_str = str(dt.date())
 
         # 1. Execute pending BUY orders from prior close at today's Open
         for order in state["pending_buys"]:
-            bar = get_bar(order["symbol"], dt)
+            sleeve = order["sleeve"]
+            cash_key = "cash_ml" if sleeve == "ML 22d" else "cash_mom"
+            bar = ohlc_map.get(order["symbol"], {}).get(dt)
             if bar is None:
                 continue
-            open_px = bar[0]
-            alloc = min(float(order["alloc_cash"]), state["cash"] * 0.995)
+
+            open_px, _, _, _, sma50 = bar
+            alloc = min(float(order["alloc_cash"]), state[cash_key] * 0.995)
             qty = int(alloc // (open_px * (1.0 + 0.0012 + slip)))
             if qty <= 0:
                 continue
+
             notional = qty * open_px
             buy_cost = calc_buy_cost(notional, slip)
-            if notional + buy_cost > state["cash"]:
+            if notional + buy_cost > state[cash_key]:
                 continue
 
-            state["cash"] -= notional + buy_cost
+            state[cash_key] -= notional + buy_cost
+            stop_pct = stop_pct_ml if sleeve == "ML 22d" else stop_pct_mom
+            target_px = round(open_px * (1.0 + target_pct), 2) if sleeve == "ML 22d" else None
+
             state["open_positions"].append(
                 {
+                    "sleeve": sleeve,
                     "symbol": order["symbol"],
                     "sector": order["sector"],
                     "signal_date": order["signal_date"],
@@ -179,56 +315,62 @@ def main() -> None:
                     "qty": qty,
                     "buy_cost": round(buy_cost, 2),
                     "stop_px": round(open_px * (1.0 - stop_pct), 2),
-                    "target_px": round(open_px * (1.0 + target_pct), 2),
+                    "target_px": target_px,
                     "days_held": 0,
                     "last_close": round(open_px, 2),
-                    "p_hit": order["p_hit"],
-                    "pred_mae": order["pred_mae"],
-                    "trailed_be": False,
+                    "last_sma50": round(sma50, 2) if np.isfinite(sma50) else None,
+                    "score": order.get("score"),
+                    "exit_next_open": False,
                 }
             )
         state["pending_buys"] = []
 
-        # 2. Mark open positions against today's OHLC and check stops/targets/time exits
+        # 2. Mark open positions against today's OHLC and process exits
         still_open = []
         for pos in state["open_positions"]:
-            bar = get_bar(pos["symbol"], dt)
+            sleeve = pos["sleeve"]
+            cash_key = "cash_ml" if sleeve == "ML 22d" else "cash_mom"
+            bar = ohlc_map.get(pos["symbol"], {}).get(dt)
             if bar is None:
                 still_open.append(pos)
                 continue
 
-            o, h, l, c = bar
+            o, h, l, c, sma50 = bar
             pos["days_held"] += 1
             pos["last_close"] = round(c, 2)
+            pos["last_sma50"] = round(sma50, 2) if np.isfinite(sma50) else None
             exit_px, reason = None, None
 
-            if pos["days_held"] == 1:
+            if pos.get("exit_next_open"):
+                exit_px, reason = o, "sma50_exit"
+            elif pos["days_held"] == 1:
                 if l <= pos["stop_px"]:
                     exit_px, reason = pos["stop_px"], "stop"
-                elif h >= pos["target_px"]:
+                elif pos["target_px"] is not None and h >= pos["target_px"]:
                     exit_px, reason = pos["target_px"], "target"
             else:
                 if o <= pos["stop_px"]:
                     exit_px, reason = o, "stop_gap"
-                elif o >= pos["target_px"]:
+                elif pos["target_px"] is not None and o >= pos["target_px"]:
                     exit_px, reason = o, "target_gap"
                 elif l <= pos["stop_px"]:
-                    exit_px, reason = pos["stop_px"], ("stop_be" if pos["trailed_be"] else "stop")
-                elif h >= pos["target_px"]:
+                    exit_px, reason = pos["stop_px"], "stop"
+                elif pos["target_px"] is not None and h >= pos["target_px"]:
                     exit_px, reason = pos["target_px"], "target"
 
-            if exit_px is None and pos["days_held"] >= horizon:
+            if exit_px is None and sleeve == "ML 22d" and pos["days_held"] >= horizon:
                 exit_px, reason = c, "time"
 
             if exit_px is not None:
                 sell_notional = pos["qty"] * exit_px
                 sell_cost = calc_sell_cost(sell_notional, slip, dp_charge)
-                state["cash"] += sell_notional - sell_cost
+                state[cash_key] += sell_notional - sell_cost
 
                 cost_basis = (pos["qty"] * pos["entry_px"]) + pos["buy_cost"]
                 net_pnl = (sell_notional - sell_cost) - cost_basis
                 new_closed.append(
                     {
+                        "sleeve": sleeve,
                         "entry_date": pos["entry_date"],
                         "exit_date": dt_str,
                         "symbol": pos["symbol"],
@@ -243,83 +385,135 @@ def main() -> None:
                     }
                 )
             else:
-                if trail_be is not None and not pos["trailed_be"] and h >= pos["entry_px"] * (1.0 + trail_be):
-                    pos["stop_px"] = round(max(pos["stop_px"], pos["entry_px"] * 1.005), 2)
-                    pos["trailed_be"] = True
+                if sleeve == "Mom V3" and np.isfinite(sma50) and c < sma50:
+                    pos["exit_next_open"] = True
                 still_open.append(pos)
 
         state["open_positions"] = still_open
 
-        # 3. Record end-of-day NAV
-        invested = sum(p["qty"] * p["last_close"] for p in state["open_positions"])
-        nav = state["cash"] + invested
+        # 3. Record end-of-day NAV per sleeve and combined
+        inv_ml = sum(p["qty"] * p["last_close"] for p in state["open_positions"] if p["sleeve"] == "ML 22d")
+        inv_mom = sum(p["qty"] * p["last_close"] for p in state["open_positions"] if p["sleeve"] == "Mom V3")
+        nav_ml = state["cash_ml"] + inv_ml
+        nav_mom = state["cash_mom"] + inv_mom
+        nav = nav_ml + nav_mom
+        invested = inv_ml + inv_mom
+        cash_tot = state["cash_ml"] + state["cash_mom"]
+
         new_equity.append(
             {
                 "date": dt_str,
                 "nav": round(nav, 2),
-                "cash": round(state["cash"], 2),
+                "nav_ml": round(nav_ml, 2),
+                "nav_mom": round(nav_mom, 2),
+                "cash": round(cash_tot, 2),
                 "invested": round(invested, 2),
                 "open_slots": len(state["open_positions"]),
                 "utilization": round(invested / nav, 4) if nav > 0 else 0.0,
             }
         )
 
-        # 4. Queue next-morning BUY orders from today's signals
-        slots_free = int(cfg["max_positions"]) - len(state["open_positions"])
-        if slots_free > 0 and dt in sig_by_date:
+        # 4A. Queue next-morning BUY orders for Sleeve A (ML 22d)
+        ml_open = [p for p in state["open_positions"] if p["sleeve"] == "ML 22d"]
+        ml_slots_free = int(cfg["ml_max_positions"]) - len(ml_open)
+        if ml_slots_free > 0 and dt in sig_by_date:
             day_sig = sig_by_date[dt]
             eligible = day_sig[
                 (day_sig["p_hit"] >= float(cfg["prob_threshold"]))
                 & (day_sig["ev_score"] > 0.0)
                 & (day_sig["pred_mae"] >= float(cfg["max_mae_limit"]))
-                & (day_sig["med_to_20_cr"].fillna(0.0) >= float(cfg["min_turnover_cr"]))
+                & (day_sig["med_to_20_cr"].fillna(0.0) >= float(cfg["min_turnover_cr_ml"]))
             ]
-            held_syms = {p["symbol"] for p in state["open_positions"]}
-            sec_counts: dict[str, int] = {}
-            for p in state["open_positions"]:
-                sec_counts[p["sector"]] = sec_counts.get(p["sector"], 0) + 1
+            held_ml = {p["symbol"] for p in ml_open}
+            sec_ml: dict[str, int] = {}
+            for p in ml_open:
+                sec_ml[p["sector"]] = sec_ml.get(p["sector"], 0) + 1
 
-            base_slot = nav / int(cfg["max_positions"])
-            avail_cash = state["cash"]
+            base_slot = nav_ml / int(cfg["ml_max_positions"])
+            avail_cash = state["cash_ml"]
             for row in eligible.itertuples(index=False):
-                if slots_free <= 0 or avail_cash < base_slot * 0.25:
+                if ml_slots_free <= 0 or avail_cash < base_slot * 0.25:
                     break
-                if row.symbol in held_syms or sec_counts.get(row.sector, 0) >= int(cfg["max_per_sector"]):
+                if row.symbol in held_ml or sec_ml.get(row.sector, 0) >= int(cfg["ml_max_per_sector"]):
                     continue
-
-                if cfg.get("inverse_mae_sizing"):
-                    scale = float(np.clip(0.08 / max(abs(row.pred_mae), 0.06), 0.50, 1.00))
-                    alloc = min(base_slot * scale, avail_cash)
-                else:
-                    alloc = min(base_slot, avail_cash)
-
-                est_qty = int(alloc // (float(row.ref_close) * (1.0 + 0.0012 + slip)))
+                alloc = min(base_slot, avail_cash)
+                ref_c = float(row.ref_close)
+                est_qty = int(alloc // (ref_c * (1.0 + 0.0012 + slip)))
                 if est_qty <= 0:
                     continue
 
                 state["pending_buys"].append(
                     {
+                        "sleeve": "ML 22d",
                         "symbol": row.symbol,
                         "sector": row.sector,
                         "signal_date": dt_str,
-                        "ref_close": round(float(row.ref_close), 2),
+                        "ref_close": round(ref_c, 2),
                         "est_qty": est_qty,
                         "alloc_cash": round(alloc, 2),
-                        "p_hit": round(float(row.p_hit), 4),
-                        "pred_mae": round(float(row.pred_mae), 4),
-                        "ev_score": round(float(row.ev_score), 4),
-                        "target_ref": round(float(row.ref_close) * (1.0 + target_pct), 2),
-                        "stop_ref": round(float(row.ref_close) * (1.0 - stop_pct), 2),
+                        "score": round(float(row.p_hit), 4),
+                        "score_label": f"p_hit {float(row.p_hit) * 100:.1f}%",
+                        "target_ref": round(ref_c * (1.0 + target_pct), 2),
+                        "stop_ref": round(ref_c * (1.0 - stop_pct_ml), 2),
                     }
                 )
-                held_syms.add(row.symbol)
-                sec_counts[row.sector] = sec_counts.get(row.sector, 0) + 1
+                held_ml.add(row.symbol)
+                sec_ml[row.sector] = sec_ml.get(row.sector, 0) + 1
                 avail_cash -= alloc
-                slots_free -= 1
+                ml_slots_free -= 1
+
+        # 4B. Queue next-morning BUY orders for Sleeve B (Momentum Leaders V3)
+        mom_open = [p for p in state["open_positions"] if p["sleeve"] == "Mom V3"]
+        mom_slots_free = int(cfg["mom_max_positions"]) - len(mom_open)
+        if mom_slots_free > 0 and dt in nifty_above_50 and dt in mom_by_date:
+            day_mom = mom_by_date[dt]
+            eligible = day_mom[
+                day_mom["med_to_20_cr"].fillna(float(cfg["min_turnover_cr_mom"])) >= float(cfg["min_turnover_cr_mom"])
+            ]
+            held_mom = {p["symbol"] for p in mom_open}
+            sec_mom: dict[str, int] = {}
+            for p in mom_open:
+                sec_mom[p["sector"]] = sec_mom.get(p["sector"], 0) + 1
+
+            base_slot = nav_mom / int(cfg["mom_max_positions"])
+            avail_cash = state["cash_mom"]
+            for row in eligible.itertuples(index=False):
+                if mom_slots_free <= 0 or avail_cash < base_slot * 0.25:
+                    break
+                if row.symbol in held_mom or sec_mom.get(row.sector, 0) >= int(cfg["mom_max_per_sector"]):
+                    continue
+                alloc = min(base_slot, avail_cash)
+                ref_c = float(row.close)
+                est_qty = int(alloc // (ref_c * (1.0 + 0.0012 + slip)))
+                if est_qty <= 0:
+                    continue
+
+                state["pending_buys"].append(
+                    {
+                        "sleeve": "Mom V3",
+                        "symbol": row.symbol,
+                        "sector": row.sector,
+                        "signal_date": dt_str,
+                        "ref_close": round(ref_c, 2),
+                        "est_qty": est_qty,
+                        "alloc_cash": round(alloc, 2),
+                        "score": round(float(row.mom_score), 2),
+                        "score_label": f"Mom {float(row.mom_score):.2f}",
+                        "target_ref": None,
+                        "stop_ref": round(ref_c * (1.0 - stop_pct_mom), 2),
+                    }
+                )
+                held_mom.add(row.symbol)
+                sec_mom[row.sector] = sec_mom.get(row.sector, 0) + 1
+                avail_cash -= alloc
+                mom_slots_free -= 1
 
         state["last_processed_date"] = dt_str
+        state["nifty_above_50"] = bool(dt in nifty_above_50)
 
-    state["cash"] = round(state["cash"], 2)
+    state["cash_ml"] = round(state["cash_ml"], 2)
+    state["cash_mom"] = round(state["cash_mom"], 2)
+    state["cash"] = round(state["cash_ml"] + state["cash_mom"], 2)
     STATE_JSON.write_text(json.dumps(state, indent=2))
 
     if new_closed:
@@ -334,14 +528,24 @@ def main() -> None:
             e_df = pd.concat([pd.read_csv(EQUITY_CSV), e_df], ignore_index=True).drop_duplicates("date", keep="last")
         e_df.to_csv(EQUITY_CSV, index=False)
 
-    invested = sum(p["qty"] * p["last_close"] for p in state["open_positions"])
-    nav = state["cash"] + invested
+    # Render artifacts/daily_orders.md
+    inv_ml = sum(p["qty"] * p["last_close"] for p in state["open_positions"] if p["sleeve"] == "ML 22d")
+    inv_mom = sum(p["qty"] * p["last_close"] for p in state["open_positions"] if p["sleeve"] == "Mom V3")
+    nav_ml = state["cash_ml"] + inv_ml
+    nav_mom = state["cash_mom"] + inv_mom
+    nav = nav_ml + nav_mom
     total_ret = (nav / state["initial_capital"]) - 1.0
+    ml_ret = (nav_ml / state["initial_capital_ml"]) - 1.0
+    mom_ret = (nav_mom / state["initial_capital_mom"]) - 1.0
+    regime = "BULLISH (Nifty > 50 DMA)" if state["nifty_above_50"] else "DEFENSIVE (Nifty < 50 DMA)"
+
+    pending_sells = [p for p in state["open_positions"] if p.get("exit_next_open")]
 
     lines = [
-        f"# Daily Paper-Trading Order Sheet — {state['last_processed_date']}",
-        f"- **Portfolio NAV:** ₹{nav:,.2f} (**{total_ret:+.2%}** vs ₹{state['initial_capital']:,.0f} start)",
-        f"- **Invested:** ₹{invested:,.2f} ({invested / nav:.1%}) | **Free Cash:** ₹{state['cash']:,.2f} | **Open Slots:** {len(state['open_positions'])} / {cfg['max_positions']}",
+        f"# Daily Dual-Sleeve Order Sheet — {state['last_processed_date']}",
+        f"- **Combined NAV:** ₹{nav:,.2f} (**{total_ret:+.2%}** vs ₹{state['initial_capital']:,.0f}) | **Regime:** {regime}",
+        f"- **Sleeve A (ML 22d):** ₹{nav_ml:,.2f} ({ml_ret:+.2%}) | Cash: ₹{state['cash_ml']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == 'ML 22d')}/{cfg['ml_max_positions']}",
+        f"- **Sleeve B (Mom V3):** ₹{nav_mom:,.2f} ({mom_ret:+.2%}) | Cash: ₹{state['cash_mom']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == 'Mom V3')}/{cfg['mom_max_positions']}",
         "",
         "## 1. Pending BUY Orders (Execute Next Session Open)",
     ]
@@ -350,53 +554,60 @@ def main() -> None:
     else:
         lines.extend(
             [
-                "| Symbol | Sector | Ref Close (₹) | Est Qty | Alloc (₹) | `p_hit` | Pred MAE | Target Ref | Stop Ref |",
-                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+                "| Sleeve | Symbol | Sector | CMP (₹) | Est Qty | Alloc (₹) | Signal | Target / Trail | Stop (-8%) |",
+                "|---|---|---|---:|---:|---:|---|---:|---:|",
             ]
         )
         for o in state["pending_buys"]:
+            tgt_str = f"₹{o['target_ref']:.2f}" if o.get("target_ref") is not None else "50 DMA Trail"
             lines.append(
-                f"| **{o['symbol']}** | {o['sector']} | {o['ref_close']:.2f} | {o['est_qty']} | "
-                f"₹{o['alloc_cash']:,.0f} | {o['p_hit']:.1%} | {o['pred_mae']:.1%} | "
-                f"{o['target_ref']:.2f} | {o['stop_ref']:.2f} |"
+                f"| {o['sleeve']} | **{o['symbol']}** | {o['sector']} | {o['ref_close']:.2f} | {o['est_qty']} | "
+                f"₹{o['alloc_cash']:,.0f} | {o.get('score_label', '')} | {tgt_str} | {o['stop_ref']:.2f} |"
             )
 
-    lines.extend(["", "## 2. Active Open Positions (GTT Stops & Targets)"])
+    lines.extend(["", "## 2. Pending SELL Orders (Next Session Open — 50 DMA Exit)"])
+    if not pending_sells:
+        lines.append("_No pending next-open SELL orders._")
+    else:
+        lines.extend(
+            [
+                "| Sleeve | Symbol | Qty | Entry (₹) | CMP (₹) | 50 DMA (₹) | Unrealized |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for p in pending_sells:
+            unr = (p["last_close"] / p["entry_px"]) - 1.0
+            dma_s = f"{p['last_sma50']:.2f}" if p.get("last_sma50") is not None else "—"
+            lines.append(
+                f"| {p['sleeve']} | **{p['symbol']}** | {p['qty']} | {p['entry_px']:.2f} | "
+                f"{p['last_close']:.2f} | {dma_s} | {unr:+.2%} |"
+            )
+
+    lines.extend(["", "## 3. Active Open Positions"])
     if not state["open_positions"]:
         lines.append("_No open positions._")
     else:
         lines.extend(
             [
-                "| Symbol | Entry Date | Days | Qty | Entry (₹) | Last (₹) | Unrealized | Stop (₹) | Target (₹) |",
-                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+                "| Sleeve | Symbol | Entry Date | Days | Qty | Entry (₹) | CMP (₹) | Unrealized | Stop (₹) | Target / 50 DMA |",
+                "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for p in state["open_positions"]:
             unr = (p["last_close"] / p["entry_px"]) - 1.0
+            days_str = f"{p['days_held']}/{horizon}" if p["sleeve"] == "ML 22d" else f"{p['days_held']}d"
+            tgt_col = (
+                f"Tgt ₹{p['target_px']:.2f}"
+                if p.get("target_px") is not None
+                else (f"50D ₹{p['last_sma50']:.2f}" if p.get("last_sma50") is not None else "50 DMA")
+            )
             lines.append(
-                f"| **{p['symbol']}** | {p['entry_date']} | {p['days_held']}/{horizon} | {p['qty']} | "
-                f"{p['entry_px']:.2f} | {p['last_close']:.2f} | {unr:+.2%} | {p['stop_px']:.2f} | {p['target_px']:.2f} |"
+                f"| {p['sleeve']} | **{p['symbol']}** | {p['entry_date']} | {days_str} | {p['qty']} | "
+                f"{p['entry_px']:.2f} | {p['last_close']:.2f} | {unr:+.2%} | {p['stop_px']:.2f} | {tgt_col} |"
             )
-
-    if LEDGER_CSV.exists():
-        hist = pd.read_csv(LEDGER_CSV).tail(10)
-        if not hist.empty:
-            lines.extend(
-                [
-                    "",
-                    "## 3. Recent Closed Trades (Last 10)",
-                    "| Exit Date | Symbol | Days | Entry (₹) | Exit (₹) | Reason | Net Ret | Net P&L (₹) |",
-                    "|---|---|---:|---:|---:|---|---:|---:|",
-                ]
-            )
-            for r in hist.itertuples(index=False):
-                lines.append(
-                    f"| {r.exit_date} | {r.symbol} | {r.days_held} | {r.entry_px:.2f} | "
-                    f"{r.exit_px:.2f} | {r.exit_reason} | {r.net_ret:+.2%} | ₹{r.net_pnl:,.0f} |"
-                )
 
     (ARTIFACTS_DIR / "daily_orders.md").write_text("\n".join(lines))
-    print(f"Done in {time.time() - t0:.1f}s! Updated artifacts/daily_orders.md", flush=True)
+    print(f"Done in {time.time() - t0:.1f}s! Updated Dual-Sleeve ledger & artifacts/daily_orders.md", flush=True)
 
 
 if __name__ == "__main__":
