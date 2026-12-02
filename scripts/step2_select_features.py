@@ -26,9 +26,9 @@ ARTIFACTS_DIR = Path("artifacts")
 
 def build_labels(
     df: pd.DataFrame,
-    horizon: int = 22,
-    target_pct: float = 0.20,
-    stop_pct: float = 0.08,
+    horizon: int = 20,
+    target_pct: float = 0.12,
+    stop_pct: float = 0.06,
 ) -> pd.DataFrame:
     """
     Point-in-time labels using next-session Open (t+1) as entry price.
