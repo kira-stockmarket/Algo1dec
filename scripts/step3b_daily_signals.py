@@ -7,7 +7,21 @@ import joblib
 import numpy as np
 import pandas as pd
 
-UNIVERSE_CSV = Path("config/nifty100_list.csv")
+
+def find_universe_csv() -> Path:
+    candidates = [
+        Path("config/nifty100_list.csv"),
+        Path("ind_nifty100list 2.csv"),
+        *sorted(Path("config").glob("*nifty100*.csv")),
+        *sorted(Path(".").glob("*nifty100*.csv")),
+    ]
+    for p in candidates:
+        if p.exists():
+            return p
+    raise FileNotFoundError("Could not locate Nifty 100 CSV in repo root or config/.")
+
+
+UNIVERSE_CSV = find_universe_csv()
 RAW_STOCKS_DIR = Path("data/raw/stocks")
 FEATURES_DIR = Path("data/features/stocks")
 MODELS_PATH = Path("models/step3_ensemble.joblib")
@@ -16,6 +30,11 @@ CONFIG_PATH = Path("artifacts/step3_config.json")
 SIGNALS_DIR = Path("data/signals")
 SIGNALS_PARQUET = SIGNALS_DIR / "daily_signals.parquet"
 ARTIFACTS_DIR = Path("artifacts")
+
+
+def to_logit(p: np.ndarray) -> np.ndarray:
+    p_clip = np.clip(p, 1e-6, 1.0 - 1e-6)
+    return np.log(p_clip / (1.0 - p_clip)).reshape(-1, 1)
 
 
 def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
@@ -46,21 +65,20 @@ def score_batch(bundle: dict, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, 
         mae_xgb = m["xgb_mae"].predict(X)
         pred_maes += (0.50 * mae_lgb + 0.50 * mae_xgb) / n_models
 
-    cal_probs = bundle["calibrator"].predict(raw_probs)
+    cal_probs = bundle["calibrator"].predict_proba(to_logit(raw_probs))[:, 1]
 
     target_pct = bundle["target_pct"]
-    stop_pct = bundle["stop_pct"]
     cost = bundle["round_trip_cost"]
-    expected_loss = np.clip(pred_maes, -stop_pct, -0.03)
-    ev_score = cal_probs * (target_pct - cost) + (1.0 - cal_probs) * (expected_loss - cost)
+    non_hit_ret = bundle["non_hit_net_ret"]
+    ev_score = cal_probs * (target_pct - cost) + (1.0 - cal_probs) * non_hit_ret
     return cal_probs, pred_maes, ev_score
 
 
 def main() -> None:
     t0 = time.time()
     parser = argparse.ArgumentParser(description="Step 3B: Incremental daily signal scoring.")
-    parser.add_argument("--full-refresh", action="store_true", help="Re-score all stored feature dates.")
-    parser.add_argument("--start-date", type=str, default="2020-01-01", help="Earliest date on initial build.")
+    parser.add_argument("--full-refresh", action="store_true")
+    parser.add_argument("--start-date", type=str, default="2020-01-01")
     args = parser.parse_args()
 
     if not MODELS_PATH.exists() or not CONFIG_PATH.exists():
