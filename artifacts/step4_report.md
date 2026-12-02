@@ -1,45 +1,39 @@
-# Step 4A Exact Daily OHLC Mark-to-Market Portfolio Report
-- **Runtime:** 24.6s | **Starting Capital:** ₹500,000 (Integer Shares)
-- **Frozen Signal Gate:** `p_hit >= 0.22`, `EV > 0`, `pred_mae >= -9.5%`, `20d Med Turnover >= ₹5.0 Cr`
-- **Execution & Indian Costs:** t+1 Open entry, overnight gap-down/gap-up fills, ₹0 brokerage, 0.1% STT each side, 0.015% stamp duty, exchange/SEBI/GST, ₹15.93 DP/sell, +15 bps/side opening slippage (~0.54% round-trip)
+# Step 4A Quality Leader & Uptrend Gate MTM Report (Option 1 Test)
+- **Runtime:** 11.2s | **Capital:** ₹500,000 | **Slippage:** 15 bps/side (~0.54% RT)
+- **Quality Leader Rule:** `>= 250 trading days` (no fresh IPOs) & `Close > 50 DMA` & `Close > 200 DMA` & `within 20% of 52W High`
+- **Market Uptrend Rule:** `Nifty 50 Close > Nifty 50 DMA`
 
-## 1. Full Signal Window MTM Comparison (2020-01-01 to 2026-12-02)
-| Variant | Trades | Win% | Avg Ret | PF | Gap Stops | Avg Stop | CAGR | Sharpe | Sortino | Calmar | Max DD | Util | Nifty CAGR | Nifty DD |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Baseline (6 Slots, MAE >= -9.5%) | 539 | 54.7% | 5.44% | 2.41 | 17 | -8.64% | 92.3% | 2.95 | 3.87 | 5.02 | -18.4% | 59.4% | 11.6% | -38.4% |
-| 8 Slots (Equal Weight) | 693 | 55.3% | 5.40% | 2.43 | 20 | -8.59% | 87.3% | 3.02 | 3.85 | 6.93 | -12.6% | 57.1% | 11.6% | -38.4% |
-| 6 Slots + Breakeven Trail (+10%) | 585 | 48.2% | 5.35% | 2.49 | 22 | -6.14% | 100.3% | 3.11 | 4.13 | 5.35 | -18.7% | 58.5% | 11.6% | -38.4% |
-| 6 Slots + Relaxed MAE (-11.5%) & Inv-MAE Size | 771 | 46.2% | 3.29% | 1.67 | 55 | -8.76% | 65.0% | 2.31 | 3.42 | 3.13 | -20.7% | 58.9% | 11.6% | -38.4% |
-| 6 Slots + Idle Cash Liquid ETF (6%) | 539 | 54.7% | 5.44% | 2.41 | 17 | -8.64% | 96.9% | 3.05 | 4.00 | 5.28 | -18.3% | 59.3% | 11.6% | -38.4% |
-| Stress Test: 6 Slots @ High Slippage (25 bps/side) | 539 | 54.2% | 5.23% | 2.32 | 17 | -8.82% | 87.3% | 2.83 | 3.71 | 4.65 | -18.8% | 59.4% | 11.6% | -38.4% |
+## 1. True Out-of-Sample Holdout (2025-04-27 to 2026-12-02)
+| Variant | Trades | Sep-Nov '26 | Win% | Avg Ret | PF | Gap Stops | CAGR | Sharpe | Calmar | Max DD | Util | Nifty CAGR |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1. Current Baseline (p>=0.22, No Leader Filter) | 64 | 0 | 54.7% | 4.76% | 2.36 | 0 | 36.1% | 2.02 | 4.23 | -8.6% | 32.5% | 3.5% |
+| 2. Leader Filter Only (p>=0.22) | 49 | 0 | 53.1% | 4.46% | 2.08 | 0 | 23.6% | 1.73 | 2.17 | -10.9% | 20.6% | 3.5% |
+| 3. Leader + Nifty>50DMA (p>=0.18 in Uptrend) | 102 | 0 | 45.1% | 2.34% | 1.45 | 7 | 26.4% | 1.43 | 1.83 | -14.5% | 45.1% | 3.5% |
+| 4. Leader + Nifty>50DMA (p>=0.16 in Uptrend) | 123 | 2 | 37.4% | 0.87% | 1.12 | 8 | 12.5% | 0.72 | 0.54 | -23.3% | 56.6% | 3.5% |
+| 5. Leader + Nifty>50DMA (p>=0.16, MAE>=-11.0%) | 158 | 5 | 41.1% | 1.42% | 1.24 | 8 | 25.2% | 1.12 | 1.14 | -22.2% | 72.1% | 3.5% |
+| 6. Leader + Nifty>50DMA (p>=0.16 + 6% Liquid ETF) | 123 | 2 | 37.4% | 0.87% | 1.12 | 8 | 14.9% | 0.83 | 0.66 | -22.6% | 56.7% | 3.5% |
 
-## 2. Pre-Holdout Window (2020-01-01 to 2025-04-26)
-| Variant | Trades | Win% | Avg Ret | PF | Gap Stops | Avg Stop | CAGR | Sharpe | Sortino | Calmar | Max DD | Util | Nifty CAGR | Nifty DD |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Baseline (6 Slots, MAE >= -9.5%) | 471 | 54.4% | 5.50% | 2.40 | 17 | -8.66% | 112.7% | 3.17 | 4.22 | 6.13 | -18.4% | 67.1% | 13.9% | -38.4% |
-| 8 Slots (Equal Weight) | 618 | 55.0% | 5.41% | 2.35 | 19 | -8.60% | 107.8% | 3.26 | 4.24 | 8.56 | -12.6% | 66.0% | 13.9% | -38.4% |
-| 6 Slots + Breakeven Trail (+10%) | 514 | 48.0% | 5.42% | 2.37 | 20 | -6.25% | 124.3% | 3.37 | 4.52 | 6.63 | -18.7% | 66.2% | 13.9% | -38.4% |
-| 6 Slots + Relaxed MAE (-11.5%) & Inv-MAE Size | 642 | 45.5% | 3.46% | 1.78 | 44 | -8.76% | 77.9% | 2.54 | 3.72 | 3.76 | -20.7% | 62.6% | 13.9% | -38.4% |
-| 6 Slots + Idle Cash Liquid ETF (6%) | 471 | 54.4% | 5.51% | 2.40 | 17 | -8.66% | 116.8% | 3.25 | 4.32 | 6.37 | -18.3% | 67.1% | 13.9% | -38.4% |
-| Stress Test: 6 Slots @ High Slippage (25 bps/side) | 471 | 53.9% | 5.29% | 2.31 | 17 | -8.84% | 106.5% | 3.05 | 4.04 | 5.68 | -18.8% | 67.2% | 13.9% | -38.4% |
+## 2. Full Signal Window Reference (2020-01-01 to 2026-12-02) — Note: Pre-Holdout is In-Sample
+| Variant | Trades | Sep-Nov '26 | Win% | Avg Ret | PF | Gap Stops | CAGR | Sharpe | Calmar | Max DD | Util | Nifty CAGR |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1. Current Baseline (p>=0.22, No Leader Filter) | 539 | 0 | 54.7% | 5.44% | 2.41 | 17 | 92.3% | 2.95 | 5.02 | -18.4% | 59.4% | 11.6% |
+| 2. Leader Filter Only (p>=0.22) | 485 | 0 | 54.9% | 5.41% | 2.36 | 20 | 80.6% | 3.01 | 6.59 | -12.2% | 51.7% | 11.6% |
+| 3. Leader + Nifty>50DMA (p>=0.18 in Uptrend) | 579 | 0 | 53.4% | 4.92% | 1.86 | 25 | 89.4% | 2.95 | 5.96 | -15.0% | 63.2% | 11.6% |
+| 4. Leader + Nifty>50DMA (p>=0.16 in Uptrend) | 606 | 2 | 51.2% | 4.45% | 1.61 | 28 | 83.0% | 2.75 | 3.53 | -23.5% | 66.6% | 11.6% |
+| 5. Leader + Nifty>50DMA (p>=0.16, MAE>=-11.0%) | 757 | 5 | 47.0% | 3.45% | 1.48 | 58 | 77.8% | 2.42 | 3.14 | -24.8% | 73.3% | 11.6% |
+| 6. Leader + Nifty>50DMA (p>=0.16 + 6% Liquid ETF) | 606 | 2 | 51.2% | 4.45% | 1.60 | 28 | 86.5% | 2.84 | 3.85 | -22.5% | 66.6% | 11.6% |
 
-## 3. Holdout Window (2025-04-27 to 2026-12-02)
-| Variant | Trades | Win% | Avg Ret | PF | Gap Stops | Avg Stop | CAGR | Sharpe | Sortino | Calmar | Max DD | Util | Nifty CAGR | Nifty DD |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Baseline (6 Slots, MAE >= -9.5%) | 64 | 54.7% | 4.76% | 2.36 | 0 | -8.50% | 36.1% | 2.02 | 2.73 | 4.23 | -8.6% | 32.5% | 3.5% | -15.6% |
-| 8 Slots (Equal Weight) | 71 | 54.9% | 5.09% | 2.51 | 1 | -8.54% | 31.4% | 2.08 | 2.69 | 3.21 | -9.8% | 26.8% | 3.5% | -15.6% |
-| 6 Slots + Breakeven Trail (+10%) | 67 | 47.8% | 4.66% | 2.61 | 2 | -5.53% | 36.6% | 2.02 | 2.82 | 2.94 | -12.5% | 32.0% | 3.5% | -15.6% |
-| 6 Slots + Relaxed MAE (-11.5%) & Inv-MAE Size | 126 | 46.8% | 2.25% | 1.49 | 11 | -8.78% | 27.0% | 1.38 | 2.19 | 1.85 | -14.6% | 45.3% | 3.5% | -15.6% |
-| 6 Slots + Idle Cash Liquid ETF (6%) | 64 | 54.7% | 4.76% | 2.35 | 0 | -8.50% | 41.4% | 2.26 | 3.04 | 4.94 | -8.4% | 32.5% | 3.5% | -15.6% |
-| Stress Test: 6 Slots @ High Slippage (25 bps/side) | 64 | 53.1% | 4.55% | 2.25 | 0 | -8.68% | 34.1% | 1.93 | 2.60 | 3.65 | -9.3% | 32.6% | 3.5% | -15.6% |
-
-## 4. Baseline (6 Slots) Exact MTM Year-by-Year Breakdown
-| Year | Trades | Win Rate | Avg Net Ret | Gap Stops | Net P&L (₹) |
-|---:|---:|---:|---:|---:|---:|
-| 2020 | 116 | 56.0% | 6.22% | 3 | ₹970,136 |
-| 2021 | 107 | 47.7% | 3.79% | 4 | ₹1,274,784 |
-| 2022 | 62 | 46.8% | 3.09% | 2 | ₹913,170 |
-| 2023 | 78 | 69.2% | 9.19% | 3 | ₹7,170,180 |
-| 2024 | 87 | 52.9% | 5.16% | 4 | ₹10,264,318 |
-| 2025 | 65 | 53.8% | 4.35% | 1 | ₹11,823,422 |
-| 2026 | 24 | 62.5% | 6.93% | 0 | ₹9,553,595 |
+## 3. Sample Quality Leader Trades (Variant 4: Jul–Dec 2026)
+| Entry Date | Exit Date | Symbol | Sector | Days | Entry (₹) | Exit (₹) | Reason | `p_hit` | Net Ret | Net P&L (₹) |
+|---|---|---|---|---:|---:|---:|---|---:|---:|---:|
+| 2026-07-07 | 2026-07-10 | **ABDL** | Fast Moving Consumer Goods | 4 | 708.70 | 652.00 | stop | 17.7% | -8.50% | ₹-8,693 |
+| 2026-07-14 | 2026-07-17 | **WELSPUNLIV** | Textiles | 4 | 174.14 | 160.21 | stop | 16.7% | -8.50% | ₹-8,589 |
+| 2026-07-17 | 2026-07-22 | **ACMESOLAR** | Power | 4 | 397.00 | 365.24 | stop | 16.5% | -8.50% | ₹-8,523 |
+| 2026-07-07 | 2026-07-24 | **NIACL** | Financial Services | 14 | 186.17 | 171.27 | stop | 17.7% | -8.50% | ₹-8,722 |
+| 2026-07-15 | 2026-08-12 | **GODREJIND** | Diversified | 21 | 1334.80 | 1228.02 | stop | 17.2% | -8.50% | ₹-8,074 |
+| 2026-08-14 | 2026-08-18 | **CPPLUS** | Capital Goods | 3 | 3575.00 | 3260.10 | stop_gap | 18.4% | -9.30% | ₹-8,669 |
+| 2026-08-14 | 2026-08-28 | **GABRIEL** | Automobile and Auto Components | 11 | 1437.80 | 1322.77 | stop | 17.3% | -8.50% | ₹-7,962 |
+| 2026-08-12 | 2026-09-01 | **AEGISLOG** | Oil Gas & Consumable Fuels | 15 | 1297.10 | 1193.33 | stop | 17.8% | -8.50% | ₹-8,067 |
+| 2026-08-07 | 2026-09-07 | **INOXINDIA** | Capital Goods | 22 | 1947.90 | 2231.40 | time | 18.2% | +13.94% | ₹13,341 |
+| 2026-11-13 | 2026-11-16 | **CPPLUS** | Capital Goods | 2 | 4248.00 | 3908.16 | stop | 17.1% | -8.50% | ₹-7,962 |
+| 2026-11-25 | 2026-12-02 | **CUPID** | Fast Moving Consumer Goods | 6 | 362.00 | 434.40 | target | 16.1% | +19.36% | ₹17,775 |
