@@ -14,7 +14,7 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 
 # Paths & Config
-UNIVERSE_CSV = Path("config/nifty100_list.csv")
+UNIVERSE_CSV = Path("ind_nifty100list 2.csv")
 RAW_STOCKS_DIR = Path("data/raw/stocks")
 BENCHMARK_PARQUET = Path("data/raw/nifty_benchmark.parquet")
 FEATURES_DIR = Path("data/features/stocks")
