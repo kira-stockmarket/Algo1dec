@@ -1,7 +1,7 @@
 {
   "version": "final_v3_full_window_absolute",
-  "selected_threshold": 0.22,
-  "max_mae_limit": -0.075,
+  "selected_threshold": 0.25,
+  "max_mae_limit": -0.095,
   "min_turnover_cr": 5.0,
   "max_positions": 6,
   "max_per_sector": 2,
@@ -9,36 +9,36 @@
   "target_pct": 0.12,
   "stop_pct": 0.06,
   "round_trip_cost": 0.004,
-  "non_hit_net_ret": -0.02257,
+  "non_hit_net_ret": -0.03386,
   "calibration_brier": {
-    "raw": 0.14718,
-    "calibrated": 0.14929
+    "raw": 0.18321,
+    "calibrated": 0.185
   },
   "calibration_ece": {
-    "raw": 0.0116,
-    "calibrated": 0.0484
+    "raw": 0.0292,
+    "calibrated": 0.0519
   },
   "prod_iters": {
-    "lgb_clf": 89,
-    "xgb_clf": 60,
-    "cat_clf": 108,
-    "lgb_mae": 65,
+    "lgb_clf": 90,
+    "xgb_clf": 89,
+    "cat_clf": 63,
+    "lgb_mae": 83,
     "xgb_mae": 60
   },
   "holdout_locked_from": "2025-04-27",
   "oos_best_metrics": {
-    "trades": 1079,
-    "win_rate": 0.4365,
-    "target_hit_rate": 0.2892,
-    "stop_hit_rate": 0.4986,
-    "avg_net_ret": 0.0068,
-    "profit_factor": 1.204,
-    "cagr": 0.1291,
-    "sharpe": 1.511,
-    "calmar": 0.275,
-    "max_dd": -0.4697,
-    "avg_util": 0.6859,
-    "bench_cagr": 0.1163,
+    "trades": 1827,
+    "win_rate": 0.405,
+    "target_hit_rate": 0.3443,
+    "stop_hit_rate": 0.5539,
+    "avg_net_ret": 0.0058,
+    "profit_factor": 1.159,
+    "cagr": 0.1865,
+    "sharpe": 1.387,
+    "calmar": 0.455,
+    "max_dd": -0.4101,
+    "avg_util": 0.857,
+    "bench_cagr": 0.1176,
     "bench_max_dd": -0.3844
   }
 }
