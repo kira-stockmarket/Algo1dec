@@ -1,0 +1,57 @@
+name: Step 3B - Daily Incremental Signals
+
+on:
+  workflow_run:
+    workflows: ["Step 2B - Update Feature & Label Store"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      full_refresh:
+        description: "Re-score full signal history from scratch"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  daily-signals:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements/step3b_signals.txt"
+
+      - name: Install Step 3B dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements/step3b_signals.txt
+
+      - name: Score latest trading session
+        run: |
+          if [ "${{ inputs.full_refresh }}" = "true" ]; then
+            python scripts/step3b_daily_signals.py --full-refresh
+          else
+            python scripts/step3b_daily_signals.py
+          fi
+
+      - name: Commit daily signals & watchlist
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/signals/daily_signals.parquet artifacts/latest_signals.csv artifacts/latest_signals.md
+          if git diff --staged --quiet; then
+            echo "No new signal updates to commit."
+          else
+            git commit -m "signals: daily Nifty 100 ensemble scores ($(date -u +'%Y-%m-%d'))"
+            git push
+          fi
