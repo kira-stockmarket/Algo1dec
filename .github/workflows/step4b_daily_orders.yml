@@ -8,6 +8,11 @@ on:
         type: boolean
         required: false
         default: false
+      capital:
+        description: "Optional starting capital override in INR (e.g. 500000)"
+        type: string
+        required: false
+        default: ""
   workflow_run:
     workflows: ["Step 3B - Daily Incremental Signals"]
     types: [completed]
@@ -15,40 +20,41 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: step4b-daily-orders
+  cancel-in-progress: false
+
 jobs:
   step4b:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install Dependencies
         run: pip install -q numpy pandas pyarrow
 
       - name: Run Step 4B Daily Portfolio Tracker
         run: |
+          ARGS=""
           if [ "${{ inputs.reset }}" = "true" ]; then
-            python scripts/step4b_portfolio_tracker.py --reset
-          else
-            python scripts/step4b_portfolio_tracker.py
+            ARGS="$ARGS --reset"
           fi
+          if [ -n "${{ inputs.capital }}" ]; then
+            ARGS="$ARGS --capital ${{ inputs.capital }}"
+          fi
+          python scripts/step4b_portfolio_tracker.py $ARGS
 
-      - name: Commit Portfolio State & Daily Orders
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/portfolio/ artifacts/daily_orders.md
-          git diff --cached --quiet || git commit -m "Step 4B: Update paper-trading ledger & daily orders"
-          git push
-
-          - name: Build Daily Dashboard
+      - name: Build Daily Dashboard
         run: python scripts/step5_build_dashboard.py
 
       - name: Commit Portfolio State, Daily Orders & Dashboard
@@ -56,5 +62,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/portfolio/ artifacts/daily_orders.md docs/index.html
-          git diff --cached --quiet || git commit -m "Step 4B: Update paper-trading ledger, orders & dashboard"
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "Step 4B: Update paper-trading ledger, orders & dashboard"
+            git pull --rebase
+            git push
+          fi
