@@ -1,0 +1,49 @@
+name: Step 4B - Daily Paper-Trading Tracker & Orders
+
+on:
+  workflow_dispatch:
+    inputs:
+      reset:
+        description: "Reset paper-trading portfolio to fresh starting capital"
+        type: boolean
+        required: false
+        default: false
+  workflow_run:
+    workflows: ["Step 3B - Daily Incremental Signals"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  step4b:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy pandas pyarrow
+
+      - name: Run Step 4B Daily Portfolio Tracker
+        run: |
+          if [ "${{ inputs.reset }}" = "true" ]; then
+            python scripts/step4b_portfolio_tracker.py --reset
+          else
+            python scripts/step4b_portfolio_tracker.py
+          fi
+
+      - name: Commit Portfolio State & Daily Orders
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/portfolio/ artifacts/daily_orders.md
+          git diff --cached --quiet || git commit -m "Step 4B: Update paper-trading ledger & daily orders"
+          git push
