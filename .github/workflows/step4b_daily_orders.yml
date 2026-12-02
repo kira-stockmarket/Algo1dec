@@ -47,3 +47,14 @@ jobs:
           git add data/portfolio/ artifacts/daily_orders.md
           git diff --cached --quiet || git commit -m "Step 4B: Update paper-trading ledger & daily orders"
           git push
+
+          - name: Build Daily Dashboard
+        run: python scripts/step5_build_dashboard.py
+
+      - name: Commit Portfolio State, Daily Orders & Dashboard
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/portfolio/ artifacts/daily_orders.md docs/index.html
+          git diff --cached --quiet || git commit -m "Step 4B: Update paper-trading ledger, orders & dashboard"
+          git push
