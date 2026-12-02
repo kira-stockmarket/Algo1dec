@@ -43,6 +43,20 @@ def to_logit(p: np.ndarray) -> np.ndarray:
     return np.log(p_clip / (1.0 - p_clip)).reshape(-1, 1)
 
 
+def compute_ece(y_true: np.ndarray, probs: np.ndarray, n_bins: int = 10) -> float:
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = len(y_true)
+    if n == 0:
+        return 0.0
+    for i in range(n_bins):
+        upper = probs <= bins[i + 1] if i == n_bins - 1 else probs < bins[i + 1]
+        mask = (probs >= bins[i]) & upper
+        if mask.sum() > 0:
+            ece += (mask.sum() / n) * abs(float(y_true[mask].mean()) - float(probs[mask].mean()))
+    return float(ece)
+
+
 def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"]).dt.normalize().astype("datetime64[ns]")
@@ -56,32 +70,6 @@ def load_industry_map(csv_path: Path = UNIVERSE_CSV) -> dict[str, str]:
     return dict(zip(df["Symbol"], df["Industry"]))
 
 
-def add_regime_adaptive_cols(
-    df: pd.DataFrame,
-    prior_daily_mean: pd.Series | None = None,
-    window: int = 252,
-) -> pd.DataFrame:
-    """
-    Strictly point-in-time regime baseline and cross-sectional rank:
-      - regime_p_base: trailing 252d mean of daily cross-sectional mean(p_hit)
-      - rel_lift: p_hit / max(regime_p_base, 0.02)
-      - cs_rank: daily rank of p_hit (1 = strongest setup on date t)
-    """
-    out = df.copy()
-    cur_daily = out.groupby("date")["p_hit"].mean().sort_index()
-    if prior_daily_mean is not None and not prior_daily_mean.empty:
-        prior_only = prior_daily_mean.loc[prior_daily_mean.index < cur_daily.index.min()]
-        full_daily = pd.concat([prior_only, cur_daily]).sort_index()
-    else:
-        full_daily = cur_daily
-
-    roll_mean = full_daily.rolling(window, min_periods=1).mean()
-    out["regime_p_base"] = out["date"].map(roll_mean).astype(np.float32)
-    out["rel_lift"] = (out["p_hit"] / np.maximum(out["regime_p_base"], 0.02)).astype(np.float32)
-    out["cs_rank"] = out.groupby("date")["p_hit"].rank(ascending=False, method="first").astype(np.int32)
-    return out
-
-
 def compute_realized_trade_outcomes(
     raw_df: pd.DataFrame,
     horizon: int = 22,
@@ -89,6 +77,14 @@ def compute_realized_trade_outcomes(
     stop_pct: float = 0.08,
     round_trip_cost: float = 0.004,
 ) -> pd.DataFrame:
+    """
+    Exact forward path simulation for each signal date t:
+      - Enter at t+1 Open
+      - Conservative stop-first rule: if a daily candle crosses both -stop_pct and +target_pct,
+        stop is assumed to trigger first.
+      - Exit at t+horizon Close if neither barrier triggers.
+      - Deduct round-trip transaction cost + slippage.
+    """
     df = raw_df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
     n = len(df)
     o = df["open"].to_numpy(dtype=np.float64)
@@ -154,6 +150,7 @@ def build_purged_folds(
     purge_days: int = 22,
     embargo_days: int = 5,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Chronological expanding-window folds with 22-session purge and 5-session embargo."""
     unique_dates = np.sort(dates.unique())
     total = len(unique_dates)
     init_train = int(total * 0.35)
@@ -176,30 +173,34 @@ def build_purged_folds(
     return folds
 
 
-def simulate_portfolio_adaptive(
+def simulate_portfolio(
     signals_df: pd.DataFrame,
     benchmark_df: pd.DataFrame,
-    lift_mult: float,
-    top_n_per_day: int = 3,
-    min_ev: float = 0.005,
+    prob_threshold: float,
     max_mae_limit: float = -0.095,
     min_turnover_cr: float = 5.0,
     max_positions: int = 6,
     max_per_sector: int = 2,
     horizon: int = 22,
-) -> dict:
+    return_trades: bool = False,
+) -> tuple[dict, pd.DataFrame] | dict:
+    """
+    Slot-constrained portfolio simulator (0% return assumed on idle cash for honest alpha reporting).
+    Ranks eligible setups by Net EV at day t close and enters at t+1 Open.
+    """
     df = signals_df.sort_values(["date", "ev_score"], ascending=[True, False]).copy()
     eligible = df[
-        (df["cs_rank"] <= top_n_per_day)
-        & (df["rel_lift"] >= lift_mult)
-        & (df["ev_score"] >= min_ev)
+        (df["p_hit"] >= prob_threshold)
+        & (df["ev_score"] > 0.0)
         & (df["pred_mae"] >= max_mae_limit)
         & (df["med_to_20_cr"] >= min_turnover_cr)
         & df["net_ret"].notna()
     ].copy()
 
     all_dates = np.sort(signals_df["date"].unique())
-    daily_pnl = np.zeros(len(all_dates), dtype=np.float64)
+    n_days = len(all_dates)
+    daily_pnl = np.zeros(n_days, dtype=np.float64)
+    daily_slots_used = np.zeros(n_days, dtype=np.float64)
 
     active: list[dict] = []
     trades: list[dict] = []
@@ -207,6 +208,8 @@ def simulate_portfolio_adaptive(
 
     for d_idx, dt in enumerate(all_dates):
         active = [pos for pos in active if pos["exit_idx"] > d_idx]
+        daily_slots_used[d_idx] = len(active)
+
         if dt not in grouped:
             continue
 
@@ -228,7 +231,7 @@ def simulate_portfolio_adaptive(
                 continue
 
             h_days = int(max(1, min(horizon, round(row.hold_days))))
-            exit_idx = min(len(all_dates) - 1, d_idx + h_days)
+            exit_idx = min(n_days - 1, d_idx + h_days)
 
             active.append({"symbol": row.symbol, "sector": row.sector, "exit_idx": exit_idx})
             held_symbols.add(row.symbol)
@@ -245,7 +248,6 @@ def simulate_portfolio_adaptive(
                     "symbol": row.symbol,
                     "sector": row.sector,
                     "p_hit": float(row.p_hit),
-                    "rel_lift": float(row.rel_lift),
                     "pred_mae": float(row.pred_mae),
                     "ev_score": float(row.ev_score),
                     "net_ret": float(row.net_ret),
@@ -254,7 +256,7 @@ def simulate_portfolio_adaptive(
                 }
             )
 
-    years = max(0.25, len(all_dates) / 252.0)
+    years = max(0.25, n_days / 252.0)
     b_sub = benchmark_df.set_index("date").reindex(all_dates)["close"].ffill().bfill()
     b_eq = (b_sub / b_sub.iloc[0]).to_numpy(dtype=np.float64)
     b_peak = np.maximum.accumulate(b_eq)
@@ -262,7 +264,7 @@ def simulate_portfolio_adaptive(
     b_cagr = float((b_eq[-1] ** (1.0 / years)) - 1.0)
 
     if not trades:
-        return {
+        empty_metrics = {
             "trades": 0,
             "win_rate": 0.0,
             "target_hit_rate": 0.0,
@@ -271,10 +273,13 @@ def simulate_portfolio_adaptive(
             "profit_factor": 0.0,
             "cagr": 0.0,
             "sharpe": 0.0,
+            "calmar": 0.0,
             "max_dd": 0.0,
+            "avg_util": 0.0,
             "bench_cagr": round(b_cagr, 4),
             "bench_max_dd": round(b_max_dd, 4),
         }
+        return (empty_metrics, pd.DataFrame()) if return_trades else empty_metrics
 
     tdf = pd.DataFrame(trades)
     wins = tdf[tdf["net_ret"] > 0]["net_ret"].sum()
@@ -288,8 +293,10 @@ def simulate_portfolio_adaptive(
     cagr = float((eq[-1] ** (1.0 / years)) - 1.0)
     vol = float(np.std(daily_pnl) * np.sqrt(252.0))
     sharpe = float((np.mean(daily_pnl) * 252.0) / (vol + 1e-8))
+    calmar = float(cagr / (abs(max_dd) + 1e-8))
+    avg_util = float(np.mean(daily_slots_used / max_positions))
 
-    return {
+    metrics = {
         "trades": int(len(tdf)),
         "win_rate": round(float((tdf["net_ret"] > 0).mean()), 4),
         "target_hit_rate": round(float((tdf["exit_reason"] == "target").mean()), 4),
@@ -298,14 +305,17 @@ def simulate_portfolio_adaptive(
         "profit_factor": round(pf, 3),
         "cagr": round(cagr, 4),
         "sharpe": round(sharpe, 3),
+        "calmar": round(calmar, 3),
         "max_dd": round(max_dd, 4),
+        "avg_util": round(avg_util, 4),
         "bench_cagr": round(b_cagr, 4),
         "bench_max_dd": round(b_max_dd, 4),
     }
+    return (metrics, tdf) if return_trades else metrics
 
 
 def predict_with_prod_bundle(bundle: dict, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Predict using the single full-window production ensemble (no multi-era variance shrinkage)."""
+    """Predict calibrated p_hit, pred_mae, and Net EV using the single full-window production ensemble."""
     m = bundle["prod_model"]
     p_lgb = m["lgb_clf"].predict_proba(X)[:, 1]
     p_xgb = m["xgb_clf"].predict_proba(X)[:, 1]
@@ -324,14 +334,12 @@ def predict_with_prod_bundle(bundle: dict, X: pd.DataFrame) -> tuple[np.ndarray,
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 3A v2: Full-Window Production Model + Regime-Adaptive Gate.")
+    parser = argparse.ArgumentParser(description="Final Step 3A: Full-Window Production Ensemble + Absolute Gate.")
     parser.add_argument("--start-date", type=str, default="2010-01-01")
     parser.add_argument("--round-trip-cost", type=float, default=0.004)
     parser.add_argument("--min-turnover-cr", type=float, default=5.0)
     parser.add_argument("--max-positions", type=int, default=6)
     parser.add_argument("--max-mae-limit", type=float, default=-0.095)
-    parser.add_argument("--top-n-per-day", type=int, default=3)
-    parser.add_argument("--min-ev", type=float, default=0.005)
     parser.add_argument("--evaluate-holdout", action="store_true")
     args = parser.parse_args()
 
@@ -423,7 +431,7 @@ def main() -> None:
     )
 
     # =========================================================================
-    # 2/6 Purged Walk-Forward Validation (to calibrate & size final trees)
+    # 2/6 5-Fold Purged Walk-Forward Validation
     # =========================================================================
     print("2/6 Running 5-fold purged LightGBM + XGBoost + CatBoost validation...", flush=True)
     folds = build_purged_folds(meta_res["date"], n_folds=5, purge_days=horizon, embargo_days=5)
@@ -568,9 +576,9 @@ def main() -> None:
         )
 
     # =========================================================================
-    # 3/6 Calibration & Regime-Adaptive Gate Sweep on OOS Folds
+    # 3/6 Out-of-Fold Platt Calibration & Absolute Probability Gate Sweep
     # =========================================================================
-    print("3/6 Calibrating OOS probabilities & sweeping regime-adaptive lift gate...", flush=True)
+    print("3/6 Fitting Platt log-odds calibrator & running OOS absolute threshold sweep...", flush=True)
     oos_idx_all = np.concatenate(oos_indices)
     raw_p_all = np.concatenate(oos_raw_probs)
     pred_mae_all = np.concatenate(oos_pred_maes)
@@ -580,12 +588,18 @@ def main() -> None:
     calibrator = LogisticRegression(C=1.0)
     calibrator.fit(to_logit(raw_p_all[:split_pt]), y_oos[:split_pt])
     cal_check = calibrator.predict_proba(to_logit(raw_p_all[split_pt:]))[:, 1]
+
+    brier_raw = float(brier_score_loss(y_oos[split_pt:], raw_p_all[split_pt:]))
+    brier_cal = float(brier_score_loss(y_oos[split_pt:], cal_check))
+    ece_raw = compute_ece(y_oos[split_pt:], raw_p_all[split_pt:])
+    ece_cal = compute_ece(y_oos[split_pt:], cal_check)
     print(
-        f"  Calibration Brier (OOS check): raw={brier_score_loss(y_oos[split_pt:], raw_p_all[split_pt:]):.5f} -> "
-        f"cal={brier_score_loss(y_oos[split_pt:], cal_check):.5f}",
+        f"  Calibration OOS check: Brier {brier_raw:.5f} -> {brier_cal:.5f} | "
+        f"ECE {ece_raw:.4f} -> {ece_cal:.4f}",
         flush=True,
     )
 
+    # Refit calibrator on full OOS validation predictions for production inference
     calibrator.fit(to_logit(raw_p_all), y_oos)
     cal_p_all = calibrator.predict_proba(to_logit(raw_p_all))[:, 1]
 
@@ -597,39 +611,49 @@ def main() -> None:
     oos_df["p_hit"] = cal_p_all
     oos_df["pred_mae"] = pred_mae_all
     oos_df["ev_score"] = ev_all
-    oos_df = add_regime_adaptive_cols(oos_df, window=252)
-    oos_daily_mean = oos_df.groupby("date")["p_hit"].mean().sort_index()
 
-    candidate_lifts = [1.8, 2.0, 2.2, 2.5, 2.8, 3.0, 3.2]
+    candidate_thresholds = [0.16, 0.18, 0.20, 0.22, 0.24, 0.25, 0.28, 0.30]
     sweep_rows = []
-    best_lift = 2.5
+    best_thresh = 0.25
     best_obj = -1e9
 
-    for lm in candidate_lifts:
-        sim = simulate_portfolio_adaptive(
+    for th in candidate_thresholds:
+        sim = simulate_portfolio(
             oos_df,
             benchmark_df,
-            lift_mult=lm,
-            top_n_per_day=args.top_n_per_day,
-            min_ev=args.min_ev,
+            prob_threshold=th,
             max_mae_limit=args.max_mae_limit,
             min_turnover_cr=args.min_turnover_cr,
             max_positions=args.max_positions,
             horizon=horizon,
         )
-        sweep_rows.append({"lift_mult": lm, **sim})
-        if sim["trades"] >= 80:
-            obj = sim["sharpe"] + 4.0 * sim["cagr"] + 0.4 * min(sim["profit_factor"], 3.0)
+        sweep_rows.append({"threshold": th, **sim})
+        if sim["trades"] >= 100:
+            # Jointly reward Sharpe, Calmar (drawdown control), and Profit Factor
+            obj = sim["sharpe"] + 1.5 * sim["calmar"] + 0.5 * min(sim["profit_factor"], 3.0)
             if obj > best_obj:
                 best_obj = obj
-                best_lift = lm
+                best_thresh = th
 
-    best_oos_sim = next(r for r in sweep_rows if r["lift_mult"] == best_lift)
+    best_oos_sim, oos_trades_df = simulate_portfolio(
+        oos_df,
+        benchmark_df,
+        prob_threshold=best_thresh,
+        max_mae_limit=args.max_mae_limit,
+        min_turnover_cr=args.min_turnover_cr,
+        max_positions=args.max_positions,
+        horizon=horizon,
+        return_trades=True,
+    )
+    if not oos_trades_df.empty:
+        oos_trades_df.to_csv(ARTIFACTS_DIR / "step3_oos_trades.csv", index=False)
+
     print(
-        f"4/6 Selected OOS adaptive gate (top {args.top_n_per_day}/day, rel_lift >= {best_lift:.1f}x, EV >= {args.min_ev:.2%}): "
+        f"4/6 Selected OOS gate p_hit >= {best_thresh:.2f}: "
         f"Trades={best_oos_sim['trades']}, WinRate={best_oos_sim['win_rate']:.1%}, "
         f"AvgNetRet={best_oos_sim['avg_net_ret']:.2%}, PF={best_oos_sim['profit_factor']:.2f}, "
-        f"CAGR={best_oos_sim['cagr']:.1%}, Sharpe={best_oos_sim['sharpe']:.2f}, MaxDD={best_oos_sim['max_dd']:.1%}",
+        f"CAGR={best_oos_sim['cagr']:.1%}, Sharpe={best_oos_sim['sharpe']:.2f}, "
+        f"MaxDD={best_oos_sim['max_dd']:.1%}, Util={best_oos_sim['avg_util']:.1%}",
         flush=True,
     )
 
@@ -637,7 +661,7 @@ def main() -> None:
     # 5/6 Fit Single Full-Window Production Model on All Research Data
     # =========================================================================
     prod_iters = {k: max(60, int(np.median(v))) for k, v in best_iters.items()}
-    print(f"5/6 Training single full-window production ensemble (median OOS iters: {prod_iters})...", flush=True)
+    print(f"5/6 Training final single full-window production ensemble (iters={prod_iters})...", flush=True)
 
     full_age_years = (meta_res["date"].max() - meta_res["date"]).dt.days.to_numpy(dtype=np.float64) / 365.25
     full_w = np.exp(-0.05 * full_age_years)
@@ -715,7 +739,7 @@ def main() -> None:
     prod_xgb_mae.fit(X_res, mae_res, sample_weight=full_w)
 
     bundle = {
-        "version": "v2_full_window_adaptive",
+        "version": "final_v3_full_window_absolute",
         "feature_cols": feature_cols,
         "horizon": horizon,
         "target_pct": target_pct,
@@ -734,21 +758,19 @@ def main() -> None:
     joblib.dump(bundle, MODELS_DIR / "step3_ensemble.joblib", compress=3)
 
     step3_cfg = {
-        "version": "v2_full_window_adaptive",
-        "selected_lift_mult": best_lift,
-        "top_n_per_day": args.top_n_per_day,
-        "min_ev": args.min_ev,
+        "version": "final_v3_full_window_absolute",
+        "selected_threshold": best_thresh,
         "max_mae_limit": args.max_mae_limit,
         "min_turnover_cr": args.min_turnover_cr,
         "max_positions": args.max_positions,
         "max_per_sector": 2,
-        "regime_window_days": 252,
-        "oos_mean_p_hit": round(float(oos_df["p_hit"].mean()), 5),
         "horizon_sessions": horizon,
         "target_pct": target_pct,
         "stop_pct": stop_pct,
         "round_trip_cost": args.round_trip_cost,
         "non_hit_net_ret": round(non_hit_net_ret, 5),
+        "calibration_brier": {"raw": round(brier_raw, 5), "calibrated": round(brier_cal, 5)},
+        "calibration_ece": {"raw": round(ece_raw, 4), "calibrated": round(ece_cal, 4)},
         "prod_iters": prod_iters,
         "holdout_locked_from": str(holdout_cutoff.date()),
         "oos_best_metrics": best_oos_sim,
@@ -756,10 +778,11 @@ def main() -> None:
     (ARTIFACTS_DIR / "step3_config.json").write_text(json.dumps(step3_cfg, indent=2))
 
     # =========================================================================
-    # 6/6 Optional Holdout Verification
+    # 6/6 Holdout Evaluation
     # =========================================================================
     holdout_sim = None
     holdout_pr_auc = None
+    holdout_roc_auc = None
     if args.evaluate_holdout and len(X_ho) > 0:
         print(f"6/6 Evaluating holdout ({holdout_cutoff.date()} to {meta_ho['date'].max().date()})...", flush=True)
         ho_p, ho_mae, ho_ev = predict_with_prod_bundle(bundle, X_ho)
@@ -767,15 +790,12 @@ def main() -> None:
         ho_df["p_hit"] = ho_p
         ho_df["pred_mae"] = ho_mae
         ho_df["ev_score"] = ho_ev
-        ho_df = add_regime_adaptive_cols(ho_df, prior_daily_mean=oos_daily_mean, window=252)
-
         holdout_pr_auc = float(average_precision_score(ho_df["y"].to_numpy(), ho_p))
-        holdout_sim = simulate_portfolio_adaptive(
+        holdout_roc_auc = float(roc_auc_score(ho_df["y"].to_numpy(), ho_p))
+        holdout_sim = simulate_portfolio(
             ho_df,
             benchmark_df,
-            lift_mult=best_lift,
-            top_n_per_day=args.top_n_per_day,
-            min_ev=args.min_ev,
+            prob_threshold=best_thresh,
             max_mae_limit=args.max_mae_limit,
             min_turnover_cr=args.min_turnover_cr,
             max_positions=args.max_positions,
@@ -784,14 +804,16 @@ def main() -> None:
     else:
         print("6/6 Holdout evaluation skipped (pass --evaluate-holdout to run).", flush=True)
 
+    # Build Final Report
     lines = [
-        "# Step 3A v2 Supervised Ensemble & Regime-Adaptive Backtest Report",
-        f"- **Runtime:** {time.time() - t0:.1f}s",
+        "# Final Step 3 Supervised Ensemble & Portfolio Backtest Report",
+        f"- **Version:** `final_v3_full_window_absolute` | **Runtime:** {time.time() - t0:.1f}s",
         f"- **Production Model:** Single full-window LightGBM + XGBoost + CatBoost (`iters={prod_iters}`)",
+        f"- **Calibration (OOS check):** Platt log-odds | Brier `{brier_raw:.5f} -> {brier_cal:.5f}` | ECE `{ece_raw:.4f} -> {ece_cal:.4f}`",
         f"- **Target / Stop / Horizon:** +{target_pct:.0%} / -{stop_pct:.0%} within {horizon} sessions (t+1 Open entry)",
         f"- **Friction assumed:** {args.round_trip_cost:.2%} round-trip | **Empirical non-target return:** {non_hit_net_ret:.2%}",
         f"- **Base +20% / -8% hit rate:** {base_rate:.2%}",
-        f"- **Selected Adaptive Gate:** `cs_rank <= {args.top_n_per_day}` & `rel_lift >= {best_lift:.1f}x` & `EV >= {args.min_ev:.2%}` & `pred_mae >= {args.max_mae_limit:.1%}` & `Turnover >= ₹{args.min_turnover_cr:.1f} Cr`",
+        f"- **Frozen Production Gate:** `p_hit >= {best_thresh:.2f}` & `EV > 0` & `pred_mae >= {args.max_mae_limit:.1%}` & `Turnover >= ₹{args.min_turnover_cr:.1f} Cr`",
         "",
         "## 1. Purged Walk-Forward Model Comparison (OOS PR-AUC)",
         "| Fold | Validation Window | LightGBM | XGBoost | CatBoost | Blended Ensemble | Ensemble ROC-AUC |",
@@ -807,36 +829,58 @@ def main() -> None:
     lines.extend(
         [
             "",
-            f"## 2. Out-of-Sample Regime-Adaptive Lift Sweep (Top {args.top_n_per_day}/Day, Max {args.max_positions} Slots, Max 2/Sector)",
-            "| Lift Gate (`rel_lift`) | Trades | Win Rate | +20% Hit | -8% Stop | Avg Net Ret | Profit Factor | CAGR | Sharpe | Max DD | Nifty CAGR | Nifty Max DD |",
-            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            f"## 2. Out-of-Sample Absolute Threshold Sweep (Max {args.max_positions} Slots, Max 2/Sector, 0% on Idle Cash)",
+            "| Threshold (`p_hit`) | Trades | Win Rate | +20% Hit | -8% Stop | Avg Net Ret | PF | CAGR | Sharpe | Calmar | Max DD | Avg Util | Nifty CAGR | Nifty Max DD |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for r in sweep_rows:
-        mark = " **" if r["lift_mult"] == best_lift else ""
+        mark = " **" if r["threshold"] == best_thresh else ""
         lines.append(
-            f"| {r['lift_mult']:.1f}x{mark} | {r['trades']} | {r['win_rate']:.1%} | "
+            f"| {r['threshold']:.2f}{mark} | {r['trades']} | {r['win_rate']:.1%} | "
             f"{r['target_hit_rate']:.1%} | {r['stop_hit_rate']:.1%} | {r['avg_net_ret']:.2%} | "
-            f"{r['profit_factor']:.2f} | {r['cagr']:.1%} | {r['sharpe']:.2f} | "
-            f"{r['max_dd']:.1%} | {r['bench_cagr']:.1%} | {r['bench_max_dd']:.1%} |"
+            f"{r['profit_factor']:.2f} | {r['cagr']:.1%} | {r['sharpe']:.2f} | {r['calmar']:.2f} | "
+            f"{r['max_dd']:.1%} | {r['avg_util']:.1%} | {r['bench_cagr']:.1%} | {r['bench_max_dd']:.1%} |"
         )
+
+    # Year-by-year OOS trade stability table
+    if not oos_trades_df.empty:
+        t_yr = oos_trades_df.copy()
+        t_yr["year"] = pd.to_datetime(t_yr["date"]).dt.year
+        lines.extend(
+            [
+                "",
+                f"## 3. Year-by-Year OOS Trade Stability (`p_hit >= {best_thresh:.2f}`)",
+                "| Year | Trades | Win Rate | +20% Hit | -8% Stop | Avg Net Ret | Sum Slot Ret |",
+                "|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for yr, grp in t_yr.groupby("year"):
+            w_r = (grp["net_ret"] > 0).mean()
+            t_r = (grp["exit_reason"] == "target").mean()
+            s_r = (grp["exit_reason"] == "stop").mean()
+            avg_r = grp["net_ret"].mean()
+            port_contrib = grp["net_ret"].sum() / args.max_positions
+            lines.append(
+                f"| {yr} | {len(grp)} | {w_r:.1%} | {t_r:.1%} | {s_r:.1%} | {avg_r:.2%} | {port_contrib:.1%} |"
+            )
 
     if holdout_sim is not None:
         lines.extend(
             [
                 "",
-                f"## 3. Holdout Verification ({holdout_cutoff.date()} to {meta_ho['date'].max().date()})",
-                f"- **Holdout Ensemble PR-AUC:** {holdout_pr_auc:.4f} (vs {meta_ho['y'].mean():.2%} holdout base rate)",
+                f"## 4. Holdout Verification ({holdout_cutoff.date()} to {meta_ho['date'].max().date()})",
+                f"- **Holdout Ensemble PR-AUC:** {holdout_pr_auc:.4f} (**{holdout_pr_auc / max(meta_ho['y'].mean(), 1e-6):.2f}x** lift over {meta_ho['y'].mean():.2%} base rate) | **ROC-AUC:** {holdout_roc_auc:.4f}",
                 f"- **Trades:** {holdout_sim['trades']} | **Win Rate:** {holdout_sim['win_rate']:.1%} "
                 f"(+20% Hit: {holdout_sim['target_hit_rate']:.1%}, -8% Stop: {holdout_sim['stop_hit_rate']:.1%})",
                 f"- **Avg Net Return / Trade:** {holdout_sim['avg_net_ret']:.2%} | **Profit Factor:** {holdout_sim['profit_factor']:.2f}",
                 f"- **Portfolio CAGR:** {holdout_sim['cagr']:.1%} (Nifty: {holdout_sim['bench_cagr']:.1%}) | "
-                f"**Sharpe:** {holdout_sim['sharpe']:.2f} | **Max DD:** {holdout_sim['max_dd']:.1%} (Nifty: {holdout_sim['bench_max_dd']:.1%})",
+                f"**Sharpe:** {holdout_sim['sharpe']:.2f} | **Max DD:** {holdout_sim['max_dd']:.1%} (Nifty: {holdout_sim['bench_max_dd']:.1%}) | **Avg Util:** {holdout_sim['avg_util']:.1%}",
             ]
         )
 
     (ARTIFACTS_DIR / "step3_report.md").write_text("\n".join(lines))
-    print(f"Done in {time.time() - t0:.1f}s! Saved v2 production model and report.", flush=True)
+    print(f"Done in {time.time() - t0:.1f}s! Final Step 3 artifacts saved.", flush=True)
 
 
 if __name__ == "__main__":
