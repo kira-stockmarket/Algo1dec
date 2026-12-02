@@ -39,6 +39,8 @@ def build_payload() -> dict:
     max_mae = float(cfg.get("max_mae_limit", -0.095))
     min_to_ml = float(cfg.get("min_turnover_cr_ml", 5.0))
     min_to_mom = float(cfg.get("min_turnover_cr_mom", 10.0))
+    sma50_exit_days = int(cfg.get("sma50_exit_days", 2))
+    sma50_exit_buffer = float(cfg.get("sma50_exit_buffer_pct", 0.02))
 
     ledger = safe_read_csv(LEDGER_CSV)
     equity = safe_read_csv(EQUITY_CSV)
@@ -66,6 +68,7 @@ def build_payload() -> dict:
         sma50_px = float(p["last_sma50"]) if p.get("last_sma50") is not None else None
         qty = int(p["qty"])
         days = int(p["days_held"])
+        below_streak = int(p.get("below_sma50_streak", 0))
         exit_next_open = bool(p.get("exit_next_open", False))
 
         mv = qty * cmp_px
@@ -96,12 +99,18 @@ def build_payload() -> dict:
                 "to_target_pct": round(to_target, 4) if to_target is not None else None,
                 "to_sma50_pct": round(to_sma50, 4) if to_sma50 is not None else None,
                 "horizon": horizon if sleeve == "ML 22d" else None,
+                "below_sma50_streak": below_streak,
                 "exit_next_open": exit_next_open,
             }
         )
 
         if exit_next_open:
             dma_txt = f"50 DMA ₹{sma50_px:.2f}" if sma50_px is not None else "50 DMA"
+            trigger_txt = (
+                f"{below_streak}d < 50 DMA"
+                if below_streak >= sma50_exit_days
+                else f">= {sma50_exit_buffer * 100:.0f}% below 50 DMA"
+            )
             sell_alerts.append(
                 {
                     "sleeve": sleeve,
@@ -109,7 +118,19 @@ def build_payload() -> dict:
                     "type": "SELL NEXT OPEN (50 DMA)",
                     "qty": qty,
                     "cmp": round(cmp_px, 2),
-                    "note": f"Closed below {dma_txt} — sell at next session Open ({u_ret * 100:+.2f}%)",
+                    "note": f"Triggered V4 exit ({trigger_txt}; {dma_txt}) — sell at next session Open ({u_ret * 100:+.2f}%)",
+                }
+            )
+        elif sleeve == "Mom V3" and below_streak >= 1:
+            dma_txt = f"₹{sma50_px:.2f}" if sma50_px is not None else "50 DMA"
+            sell_alerts.append(
+                {
+                    "sleeve": sleeve,
+                    "symbol": p["symbol"],
+                    "type": "DAY 1 < 50 DMA",
+                    "qty": qty,
+                    "cmp": round(cmp_px, 2),
+                    "note": f"Day 1 close below 50 DMA ({dma_txt}) — exits next open if it closes < 50 DMA again tomorrow",
                 }
             )
         elif sleeve == "ML 22d" and days >= horizon - 1:
@@ -211,6 +232,8 @@ def build_payload() -> dict:
                 "pred_mae": max_mae,
                 "min_to_ml": min_to_ml,
                 "min_to_mom": min_to_mom,
+                "sma50_exit_days": sma50_exit_days,
+                "sma50_exit_buffer": sma50_exit_buffer,
             },
         },
         "summary": {
@@ -254,7 +277,7 @@ def render_html(payload: dict) -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nifty 500 Dual-Sleeve Desk</title>
+  <title>Nifty 500 Dual-Sleeve Desk (V4 Final)</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.2/dist/chart.umd.min.js"></script>
   <style>
     :root {{
@@ -434,7 +457,7 @@ rPill.textContent = M.nifty_above_50 ? 'Nifty > 50 DMA: BULLISH' : 'Nifty < 50 D
 rPill.className = `pill ${{M.nifty_above_50 ? 'pill-bull' : 'pill-bear'}}`;
 
 document.getElementById('gate-pill').textContent =
-  `ML: p>=${{(M.gate.p_hit*100).toFixed(0)}}%, MAE>=${{(M.gate.pred_mae*100).toFixed(1)}}% | Mom V3: 10 Slots, 50DMA`;
+  `ML: p>=${{(M.gate.p_hit*100).toFixed(0)}}%, MAE>=${{(M.gate.pred_mae*100).toFixed(1)}}% | Mom V3: 10 Slots, ${{M.gate.sma50_exit_days}}d/-${{(M.gate.sma50_exit_buffer*100).toFixed(0)}}% 50DMA`;
 
 const kpis = [
   {{ label: 'Combined NAV', val: inr.format(S.nav), meta: `Total: ${{pct(S.total_ret, true)}} (Start ${{inr.format(S.initial_capital)}})`, c: cls(S.total_ret) }},
@@ -467,7 +490,7 @@ if (!DATA.pending_buys.length) {{
             <td class="l"><strong>${{b.symbol}}</strong><br><span class="sub">${{b.sector}}</span></td>
             <td>${{b.est_qty}}</td>
             <td>${{num2(b.ref_close)}}</td>
-            <td class="pos">${{b.target_ref != null ? num2(b.target_ref) : '50 DMA Trail'}}</td>
+            <td class="pos">${{b.target_ref != null ? num2(b.target_ref) : '2d/-2% 50 DMA'}}</td>
             <td class="neg">${{num2(b.stop_ref)}}</td>
             <td>${{inr.format(b.alloc_cash)}}</td>
             <td class="l">${{b.score_label || ''}}</td>
@@ -525,9 +548,13 @@ function renderLive() {{
             trailCell = `<span class="pos">Tgt ${{num2(p.target_px)}}</span> <span class="sub">(+${{(p.to_target_pct*100).toFixed(1)}}%)</span>`;
           }} else if (p.last_sma50 != null) {{
             const dist = (p.to_sma50_pct * 100).toFixed(1);
-            trailCell = p.exit_next_open
-              ? `<span class="badge b-sell">EXIT &lt; 50D (${{num2(p.last_sma50)}})</span>`
-              : `50D ${{num2(p.last_sma50)}} <span class="sub">(${{dist >= 0 ? '+' : ''}}${{dist}}%)</span>`;
+            if (p.exit_next_open) {{
+              trailCell = `<span class="badge b-sell">EXIT &lt; 50D (${{num2(p.last_sma50)}})</span>`;
+            }} else if ((p.below_sma50_streak || 0) >= 1) {{
+              trailCell = `<span class="badge b-warn">DAY 1 &lt; 50D (${{num2(p.last_sma50)}})</span>`;
+            }} else {{
+              trailCell = `50D ${{num2(p.last_sma50)}} <span class="sub">(${{dist >= 0 ? '+' : ''}}${{dist}}%)</span>`;
+            }}
           }}
           return `
             <tr>
