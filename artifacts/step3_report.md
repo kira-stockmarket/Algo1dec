@@ -1,5 +1,5 @@
 # Step 3A Supervised Ensemble & Portfolio Backtest Report
-- **Runtime:** 335.2s
+- **Runtime:** 251.5s
 - **Features used:** 250
 - **Target / Stop / Horizon:** +20% / -8% within 22 sessions (t+1 Open entry)
 - **Friction assumed:** 0.40% round-trip | **Empirical non-target return:** -1.50%
@@ -27,5 +27,8 @@
 | 0.28 | 90 | 44.4% | 27.8% | 53.3% | 2.36% | 1.51 | 3.6% | 1.06 | -27.2% | 11.6% | -38.4% |
 | 0.32 | 36 | 47.2% | 36.1% | 50.0% | 3.86% | 1.88 | 2.4% | 1.18 | -12.3% | 11.6% | -38.4% |
 
-## 3. Holdout Status: LOCKED (`2025-04-27` onward)
-Re-run Step 3A with `evaluate_holdout: true` only after your model and threshold settings are frozen.
+## 3. Untouched Holdout Evaluation (2025-04-27 to 2026-10-27)
+- **Holdout Ensemble PR-AUC:** 0.1118 (vs 4.01% holdout base rate)
+- **Trades:** 0 | **Win Rate:** 0.0% (+20% Hit: 0.0%, -8% Stop: 0.0%)
+- **Avg Net Return / Trade:** 0.00% | **Profit Factor:** 0.00
+- **Portfolio CAGR:** 0.0% (Nifty: 0.0%) | **Sharpe:** 0.00 | **Max DD:** 0.0% (Nifty: 0.0%)
