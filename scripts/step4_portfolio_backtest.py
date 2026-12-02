@@ -36,28 +36,25 @@ def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.93) -
     return stt + exch_sebi + gst + (slippage * notional) + dp_charge
 
 
-def load_market_data(
+def load_momentum_data(
     symbols: list[str],
     sector_map: dict[str, str],
     min_date: pd.Timestamp,
 ) -> tuple[
-    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
-    dict[str, set[pd.Timestamp]],
+    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]],
     dict[pd.Timestamp, pd.DataFrame],
 ]:
     """
     Loads raw OHLCV for all symbols and precomputes:
-      1. ohlc_map[sym][dt] = (open, high, low, close, sma50)
-      2. leader_map[sym] = set of dates passing Quality Leader criteria:
+      1. ohlc_map[sym][dt] = (open, high, low, close, sma20, sma50)
+      2. mom_by_date[dt] = DataFrame of Quality Leaders ranked by risk-adjusted momentum:
             >= 250 sessions listed (no fresh IPOs)
             Close > 50 DMA and Close > 200 DMA
             Close >= 80% of 252-day High (within 20% of 52W High)
             6M Return > 0
-      3. mom_by_date[dt] = DataFrame of Quality Leaders ranked by risk-adjusted momentum:
             mom_score = (0.5 * 6M_ret + 0.5 * 3M_ret) / (6M_ann_vol + 0.05)
     """
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]] = {}
-    leader_map: dict[str, set[pd.Timestamp]] = {}
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]] = {}
     mom_chunks: list[pd.DataFrame] = []
 
     for sym in symbols:
@@ -84,6 +81,7 @@ def load_market_data(
         close = df["close"].astype(float)
         high = df["high"].astype(float)
 
+        sma20 = close.rolling(20, min_periods=20).mean()
         sma50 = close.rolling(50, min_periods=50).mean()
         sma200 = close.rolling(200, min_periods=200).mean()
         high252 = high.rolling(252, min_periods=200).max()
@@ -107,6 +105,7 @@ def load_market_data(
             & (ret_6m > 0.0)
         )
 
+        df["sma20"] = sma20
         df["sma50"] = sma50
         df["is_leader"] = is_leader.fillna(False)
         df["mom_score"] = mom_score
@@ -119,12 +118,12 @@ def load_market_data(
                 float(row.high),
                 float(row.low),
                 float(row.close),
+                float(row.sma20) if np.isfinite(row.sma20) else np.nan,
                 float(row.sma50) if np.isfinite(row.sma50) else np.nan,
             )
             for row in sub.itertuples(index=False)
             if np.isfinite(row.open) and row.open > 0 and np.isfinite(row.close) and row.close > 0
         }
-        leader_map[sym] = set(sub.loc[sub["is_leader"], "date"])
 
         lead_sub = sub.loc[
             sub["is_leader"] & np.isfinite(sub["mom_score"]),
@@ -144,47 +143,31 @@ def load_market_data(
     else:
         mom_by_date = {}
 
-    return ohlc_map, leader_map, mom_by_date
+    return ohlc_map, mom_by_date
 
 
-def run_mtm_backtest(
-    signals_df: pd.DataFrame,
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
+def run_v6_stress_test(
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]],
     mom_by_date: dict[pd.Timestamp, pd.DataFrame],
     benchmark_df: pd.DataFrame,
+    nifty_above_50: set[pd.Timestamp],
+    nifty_below_50: set[pd.Timestamp],
+    nifty_below_200: set[pd.Timestamp],
     start_date: pd.Timestamp,
     end_date: pd.Timestamp,
-    mode: str = "ml",  # "ml" or "momentum"
     initial_capital: float = 500_000.0,
-    prob_threshold: float = 0.22,
-    max_mae_limit: float = -0.095,
-    min_turnover_cr: float = 5.0,
     max_positions: int = 6,
     max_per_sector: int = 2,
-    target_pct: float | None = 0.20,
-    stop_pct: float = 0.08,
-    horizon: int | None = 22,
-    use_sma50_exit: bool = False,
+    stop_pct: float = 0.10,
+    min_turnover_cr: float = 10.0,
+    crash_mode: str = "none",  # "none" | "nifty200_sma20" | "nifty200_all" | "nifty50_sma20"
     slippage_one_way: float = 0.0015,
     dp_charge: float = 15.93,
     liquid_yield_pa: float = 0.0,
-    leader_map: dict[str, set[pd.Timestamp]] | None = None,
-    require_leader: bool = False,
-    uptrend_dates: set[pd.Timestamp] | None = None,
-    uptrend_prob_threshold: float | None = None,
-    require_nifty_uptrend: bool = False,
 ) -> tuple[dict, pd.DataFrame, pd.DataFrame, list[dict]]:
     all_dates = sorted(d for d in benchmark_df["date"].unique() if start_date <= d <= end_date)
     if len(all_dates) < 5:
         return {}, pd.DataFrame(), pd.DataFrame(), []
-
-    sig_by_date: dict[pd.Timestamp, pd.DataFrame] = {}
-    if mode == "ml":
-        sub_sig = signals_df.loc[(signals_df["date"] >= start_date) & (signals_df["date"] <= end_date)]
-        sig_by_date = {
-            dt: grp.sort_values("ev_score", ascending=False)
-            for dt, grp in sub_sig.groupby("date")
-        }
 
     cash = float(initial_capital)
     daily_liquid_rate = (1.0 + liquid_yield_pa) ** (1.0 / 252.0) - 1.0 if liquid_yield_pa > 0 else 0.0
@@ -236,11 +219,10 @@ def run_mtm_backtest(
                         "qty": qty,
                         "buy_cost": buy_cost,
                         "stop_px": open_px * (1.0 - stop_pct),
-                        "target_px": open_px * (1.0 + target_pct) if target_pct is not None else None,
                         "days_held": 0,
                         "last_close": open_px,
                         "score": order["score"],
-                        "exit_next_open": False,
+                        "pending_exit_reason": None,
                     }
                 )
             pending_orders = []
@@ -254,33 +236,23 @@ def run_mtm_backtest(
                 still_open.append(pos)
                 continue
 
-            o, h, l, c, sma50 = bar
+            o, h, l, c, sma20, sma50 = bar
             pos["days_held"] += 1
             pos["last_close"] = c
             exit_px = None
             exit_reason = None
 
-            # Pending next-open exit triggered by prior close < 50 DMA
-            if pos["exit_next_open"]:
+            if pos["pending_exit_reason"] is not None:
                 exit_px = o
-                exit_reason = "sma50_exit"
+                exit_reason = pos["pending_exit_reason"]
             elif pos["days_held"] == 1:
                 if l <= pos["stop_px"]:
                     exit_px, exit_reason = pos["stop_px"], "stop"
-                elif pos["target_px"] is not None and h >= pos["target_px"]:
-                    exit_px, exit_reason = pos["target_px"], "target"
             else:
                 if o <= pos["stop_px"]:
                     exit_px, exit_reason = o, "stop_gap"
-                elif pos["target_px"] is not None and o >= pos["target_px"]:
-                    exit_px, exit_reason = o, "target_gap"
                 elif l <= pos["stop_px"]:
                     exit_px, exit_reason = pos["stop_px"], "stop"
-                elif pos["target_px"] is not None and h >= pos["target_px"]:
-                    exit_px, exit_reason = pos["target_px"], "target"
-
-            if exit_px is None and horizon is not None and pos["days_held"] >= horizon:
-                exit_px, exit_reason = c, "time"
 
             if exit_px is not None:
                 sell_notional = pos["qty"] * exit_px
@@ -303,15 +275,20 @@ def run_mtm_backtest(
                         "exit_px": round(exit_px, 2),
                         "days_held": pos["days_held"],
                         "exit_reason": exit_reason,
-                        "score": round(pos["score"], 4),
                         "net_pnl": round(net_pnl, 2),
                         "net_ret": round(net_ret, 5),
                     }
                 )
             else:
-                # Realistic 50 DMA exit: if today's close falls below 50 DMA, queue exit at tomorrow's Open
-                if use_sma50_exit and np.isfinite(sma50) and c < sma50:
-                    pos["exit_next_open"] = True
+                # End-of-day exit triggers -> executed realistically at tomorrow's Open
+                if crash_mode == "nifty200_all" and dt in nifty_below_200:
+                    pos["pending_exit_reason"] = "crash_nifty200"
+                elif crash_mode == "nifty200_sma20" and dt in nifty_below_200 and np.isfinite(sma20) and c < sma20:
+                    pos["pending_exit_reason"] = "crash_sma20"
+                elif crash_mode == "nifty50_sma20" and dt in nifty_below_50 and np.isfinite(sma20) and c < sma20:
+                    pos["pending_exit_reason"] = "def_sma20"
+                elif np.isfinite(sma50) and c < sma50:
+                    pos["pending_exit_reason"] = "sma50_exit"
                 still_open.append(pos)
 
         open_positions = still_open
@@ -331,11 +308,13 @@ def run_mtm_backtest(
             }
         )
 
-        # 4. Generate pending BUY orders at today's close for tomorrow's Open
+        # 4. Queue next-morning BUY orders only when Nifty > 50 DMA (and not in crash liquidation)
         slots_free = max_positions - len(open_positions)
-        if slots_free <= 0:
+        if slots_free <= 0 or dt not in nifty_above_50:
             continue
-        if require_nifty_uptrend and (uptrend_dates is None or dt not in uptrend_dates):
+        if crash_mode in ("nifty200_all", "nifty200_sma20") and dt in nifty_below_200:
+            continue
+        if dt not in mom_by_date:
             continue
 
         held_symbols = {p["symbol"] for p in open_positions}
@@ -345,69 +324,29 @@ def run_mtm_backtest(
 
         base_slot_cash = nav / max_positions
         avail_cash = cash
+        day_mom = mom_by_date[dt]
+        eligible = day_mom[day_mom["med_to_20_cr"].fillna(min_turnover_cr) >= min_turnover_cr]
 
-        if mode == "ml":
-            if dt not in sig_by_date:
+        for row in eligible.itertuples(index=False):
+            if slots_free <= 0 or avail_cash < base_slot_cash * 0.25:
+                break
+            if row.symbol in held_symbols or sector_counts.get(row.sector, 0) >= max_per_sector:
                 continue
-            eff_prob = prob_threshold
-            if uptrend_prob_threshold is not None and uptrend_dates is not None and dt in uptrend_dates:
-                eff_prob = uptrend_prob_threshold
 
-            day_sig = sig_by_date[dt]
-            eligible = day_sig[
-                (day_sig["p_hit"] >= eff_prob)
-                & (day_sig["ev_score"] > 0.0)
-                & (day_sig["pred_mae"] >= max_mae_limit)
-                & (day_sig["med_to_20_cr"].fillna(0.0) >= min_turnover_cr)
-            ]
-            for row in eligible.itertuples(index=False):
-                if slots_free <= 0 or avail_cash < base_slot_cash * 0.25:
-                    break
-                if row.symbol in held_symbols or sector_counts.get(row.sector, 0) >= max_per_sector:
-                    continue
-                if require_leader and leader_map is not None and dt not in leader_map.get(row.symbol, set()):
-                    continue
-
-                target_alloc = min(base_slot_cash, avail_cash)
-                pending_orders.append(
-                    {
-                        "symbol": row.symbol,
-                        "sector": row.sector,
-                        "signal_date": dt,
-                        "alloc_cash": target_alloc,
-                        "score": float(row.p_hit),
-                    }
-                )
-                held_symbols.add(row.symbol)
-                sector_counts[row.sector] = sector_counts.get(row.sector, 0) + 1
-                avail_cash -= target_alloc
-                slots_free -= 1
-
-        elif mode == "momentum":
-            if dt not in mom_by_date:
-                continue
-            day_mom = mom_by_date[dt]
-            eligible = day_mom[day_mom["med_to_20_cr"].fillna(min_turnover_cr) >= min_turnover_cr]
-            for row in eligible.itertuples(index=False):
-                if slots_free <= 0 or avail_cash < base_slot_cash * 0.25:
-                    break
-                if row.symbol in held_symbols or sector_counts.get(row.sector, 0) >= max_per_sector:
-                    continue
-
-                target_alloc = min(base_slot_cash, avail_cash)
-                pending_orders.append(
-                    {
-                        "symbol": row.symbol,
-                        "sector": row.sector,
-                        "signal_date": dt,
-                        "alloc_cash": target_alloc,
-                        "score": float(row.mom_score),
-                    }
-                )
-                held_symbols.add(row.symbol)
-                sector_counts[row.sector] = sector_counts.get(row.sector, 0) + 1
-                avail_cash -= target_alloc
-                slots_free -= 1
+            target_alloc = min(base_slot_cash, avail_cash)
+            pending_orders.append(
+                {
+                    "symbol": row.symbol,
+                    "sector": row.sector,
+                    "signal_date": dt,
+                    "alloc_cash": target_alloc,
+                    "score": float(row.mom_score),
+                }
+            )
+            held_symbols.add(row.symbol)
+            sector_counts[row.sector] = sector_counts.get(row.sector, 0) + 1
+            avail_cash -= target_alloc
+            slots_free -= 1
 
     eq_df = pd.DataFrame(equity_rows)
     trades_df = pd.DataFrame(closed_trades)
@@ -419,14 +358,19 @@ def run_mtm_backtest(
     years = max(0.25, len(eq_df) / 252.0)
     cagr = float((eq_df["nav"].iloc[-1] / initial_capital) ** (1.0 / years) - 1.0)
     max_dd = float(eq_df["drawdown"].min())
+    dd_date = str(eq_df.loc[eq_df["drawdown"].idxmin(), "date"].date())
     vol = float(eq_df["daily_ret"].std() * np.sqrt(252.0))
     sharpe = float((eq_df["daily_ret"].mean() * 252.0) / (vol + 1e-8))
+    downside = eq_df.loc[eq_df["daily_ret"] < 0, "daily_ret"]
+    down_vol = float(downside.std() * np.sqrt(252.0)) if len(downside) > 1 else 1e-8
+    sortino = float((eq_df["daily_ret"].mean() * 252.0) / (down_vol + 1e-8))
     calmar = float(cagr / (abs(max_dd) + 1e-8))
     avg_util = float(eq_df["utilization"].mean())
 
     b_sub = benchmark_df.set_index("date").reindex(eq_df["date"])["close"].ffill().bfill()
     b_eq = (b_sub / b_sub.iloc[0]).to_numpy(dtype=np.float64)
     b_cagr = float((b_eq[-1] ** (1.0 / years)) - 1.0)
+    b_max_dd = float(((b_eq / np.maximum.accumulate(b_eq)) - 1.0).min())
 
     if not trades_df.empty:
         wins = trades_df.loc[trades_df["net_pnl"] > 0, "net_pnl"].sum()
@@ -435,39 +379,34 @@ def run_mtm_backtest(
         win_rate = float((trades_df["net_ret"] > 0).mean())
         avg_net_ret = float(trades_df["net_ret"].mean())
         gap_stops = int((trades_df["exit_reason"] == "stop_gap").sum())
-        sep_nov_closed = int(
-            trades_df["entry_date"].between(pd.Timestamp("2026-09-01"), pd.Timestamp("2026-11-30")).sum()
-        )
     else:
         pf = win_rate = avg_net_ret = 0.0
-        gap_stops = sep_nov_closed = 0
-
-    sep_nov_open = sum(
-        1 for p in open_positions if pd.Timestamp("2026-09-01") <= p["entry_date"] <= pd.Timestamp("2026-11-30")
-    )
+        gap_stops = 0
 
     metrics = {
         "final_nav": round(float(eq_df["nav"].iloc[-1]), 2),
         "trades": int(len(trades_df)),
         "open_now": int(len(open_positions)),
-        "sep_nov_26": sep_nov_closed + sep_nov_open,
         "win_rate": round(win_rate, 4),
         "gap_stops": gap_stops,
         "avg_net_ret": round(avg_net_ret, 4),
         "pf": round(pf, 2),
         "cagr": round(cagr, 4),
         "sharpe": round(sharpe, 2),
+        "sortino": round(sortino, 2),
         "calmar": round(calmar, 2),
         "max_dd": round(max_dd, 4),
+        "dd_date": dd_date,
         "avg_util": round(avg_util, 4),
         "bench_cagr": round(b_cagr, 4),
+        "bench_max_dd": round(b_max_dd, 4),
     }
     return metrics, eq_df, trades_df, open_positions
 
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 4A: All-in-One ML vs 55d Stretch vs Pure Momentum-Leader MTM Backtest.")
+    parser = argparse.ArgumentParser(description="Step 4A: Variant 6 Drawdown Stress Test (Slots, Stop & Crash Protection).")
     parser.add_argument("--capital", type=float, default=500_000.0)
     parser.add_argument("--slippage-bps", type=float, default=15.0)
     parser.add_argument("--liquid-yield", type=float, default=0.06)
@@ -479,15 +418,15 @@ def main() -> None:
     benchmark_df = normalize_dates(pd.read_parquet(BENCHMARK_PARQUET)).sort_values("date").reset_index(drop=True)
 
     benchmark_df["sma50"] = benchmark_df["close"].rolling(50, min_periods=50).mean()
-    nifty_uptrend_dates = set(benchmark_df.loc[benchmark_df["close"] > benchmark_df["sma50"], "date"])
+    benchmark_df["sma200"] = benchmark_df["close"].rolling(200, min_periods=200).mean()
+
+    nifty_above_50 = set(benchmark_df.loc[benchmark_df["close"] > benchmark_df["sma50"], "date"])
+    nifty_below_50 = set(benchmark_df.loc[benchmark_df["close"] < benchmark_df["sma50"], "date"])
+    nifty_below_200 = set(benchmark_df.loc[benchmark_df["close"] < benchmark_df["sma200"], "date"])
 
     min_sig_date = signals_df["date"].min()
     max_sig_date = signals_df["date"].max()
     holdout_start = pd.Timestamp(cfg["holdout_locked_from"])
-
-    prob_thresh = float(cfg["selected_threshold"])
-    max_mae = float(cfg["max_mae_limit"])
-    min_to = float(cfg["min_turnover_cr"])
     slip = args.slippage_bps / 10_000.0
 
     sector_map = (
@@ -497,215 +436,168 @@ def main() -> None:
     )
     symbols = sorted(signals_df["symbol"].unique())
 
-    print(f"1/3 Loading OHLCV & computing Leader/Momentum factors for {len(symbols)} stocks...", flush=True)
-    ohlc_map, leader_map, mom_by_date = load_market_data(symbols, sector_map, min_sig_date)
+    print(f"1/3 Loading OHLCV & momentum factors for {len(symbols)} stocks...", flush=True)
+    ohlc_map, mom_by_date = load_momentum_data(symbols, sector_map, min_sig_date)
 
     variants = [
         {
-            "name": "1. ML Baseline (22d, +20%/-8%, p>=0.22)",
-            "mode": "ml",
-            "prob": prob_thresh,
-            "uptrend_prob": None,
-            "target": 0.20,
+            "name": "1. V6 Reference (6 Slots, -10% SL, No Crash Exit)",
+            "slots": 6,
+            "stop": 0.10,
+            "crash": "none",
+            "liquid": 0.0,
+        },
+        {
+            "name": "2. 10 Slots (-10% SL, No Crash Exit)",
+            "slots": 10,
+            "stop": 0.10,
+            "crash": "none",
+            "liquid": 0.0,
+        },
+        {
+            "name": "3. 10 Slots + -8% SL (No Crash Exit)",
+            "slots": 10,
             "stop": 0.08,
-            "horizon": 22,
-            "sma50_exit": False,
-            "require_leader": False,
-            "req_nifty": False,
-            "min_to": min_to,
+            "crash": "none",
             "liquid": 0.0,
         },
         {
-            "name": "2. ML 55d Stretch (55d, +20%/-10%, Leader, p>=0.18)",
-            "mode": "ml",
-            "prob": 0.18,
-            "uptrend_prob": None,
-            "target": 0.20,
-            "stop": 0.10,
-            "horizon": 55,
-            "sma50_exit": False,
-            "require_leader": True,
-            "req_nifty": False,
-            "min_to": 10.0,
+            "name": "4. 10 Slots + -8% SL + Nifty<200DMA -> Exit <20DMA",
+            "slots": 10,
+            "stop": 0.08,
+            "crash": "nifty200_sma20",
             "liquid": 0.0,
         },
         {
-            "name": "3. ML 55d Stretch + Nifty>50DMA (p>=0.16 in Uptrend)",
-            "mode": "ml",
-            "prob": prob_thresh,
-            "uptrend_prob": 0.16,
-            "target": 0.20,
-            "stop": 0.10,
-            "horizon": 55,
-            "sma50_exit": False,
-            "require_leader": True,
-            "req_nifty": False,
-            "min_to": 10.0,
+            "name": "5. 10 Slots + -8% SL + Nifty<200DMA -> Exit ALL to Cash",
+            "slots": 10,
+            "stop": 0.08,
+            "crash": "nifty200_all",
             "liquid": 0.0,
         },
         {
-            "name": "4. Momentum Leaders (55d, +20%/-10%, TO>=10Cr)",
-            "mode": "momentum",
-            "prob": 0.0,
-            "uptrend_prob": None,
-            "target": 0.20,
-            "stop": 0.10,
-            "horizon": 55,
-            "sma50_exit": False,
-            "require_leader": True,
-            "req_nifty": False,
-            "min_to": 10.0,
+            "name": "6. 10 Slots + -8% SL + Nifty<50DMA -> Exit <20DMA",
+            "slots": 10,
+            "stop": 0.08,
+            "crash": "nifty50_sma20",
             "liquid": 0.0,
         },
         {
-            "name": "5. Momentum Leaders (50 DMA Trail, -10% SL, Uncapped)",
-            "mode": "momentum",
-            "prob": 0.0,
-            "uptrend_prob": None,
-            "target": None,
-            "stop": 0.10,
-            "horizon": None,
-            "sma50_exit": True,
-            "require_leader": True,
-            "req_nifty": False,
-            "min_to": 10.0,
+            "name": "7. 6 Slots + -8% SL + Nifty<50DMA -> Exit <20DMA",
+            "slots": 6,
+            "stop": 0.08,
+            "crash": "nifty50_sma20",
             "liquid": 0.0,
         },
         {
-            "name": "6. Momentum Leaders + Nifty>50DMA (50 DMA Trail)",
-            "mode": "momentum",
-            "prob": 0.0,
-            "uptrend_prob": None,
-            "target": None,
-            "stop": 0.10,
-            "horizon": None,
-            "sma50_exit": True,
-            "require_leader": True,
-            "req_nifty": True,
-            "min_to": 10.0,
-            "liquid": 0.0,
-        },
-        {
-            "name": f"7. Momentum Leaders + Nifty>50DMA (50 DMA + {args.liquid_yield:.0%} Liquid)",
-            "mode": "momentum",
-            "prob": 0.0,
-            "uptrend_prob": None,
-            "target": None,
-            "stop": 0.10,
-            "horizon": None,
-            "sma50_exit": True,
-            "require_leader": True,
-            "req_nifty": True,
-            "min_to": 10.0,
+            "name": f"8. 10 Slots + -8% SL + Nifty<50DMA -> Exit <20DMA (+{args.liquid_yield:.0%} Liquid)",
+            "slots": 10,
+            "stop": 0.08,
+            "crash": "nifty50_sma20",
             "liquid": args.liquid_yield,
         },
     ]
 
-    print("2/3 Running exact daily OHLC MTM simulations across all 7 strategies...", flush=True)
-    ho_rows, full_rows = [], []
-    mom_trail_ho_trades = pd.DataFrame()
-    mom_trail_open: list[dict] = []
+    print("2/3 Running 7-Year OOS & Holdout MTM stress tests across 8 drawdown-control variants...", flush=True)
+    full_rows, ho_rows = [], []
+    best_calmar = -1.0
+    best_name = ""
+    best_eq = pd.DataFrame()
+    best_open: list[dict] = []
 
     for idx_v, v in enumerate(variants):
         common = dict(
-            signals_df=signals_df,
             ohlc_map=ohlc_map,
             mom_by_date=mom_by_date,
             benchmark_df=benchmark_df,
-            mode=v["mode"],
+            nifty_above_50=nifty_above_50,
+            nifty_below_50=nifty_below_50,
+            nifty_below_200=nifty_below_200,
             initial_capital=args.capital,
-            prob_threshold=v["prob"],
-            max_mae_limit=max_mae,
-            min_turnover_cr=v["min_to"],
-            max_positions=6,
+            max_positions=v["slots"],
             max_per_sector=2,
-            target_pct=v["target"],
             stop_pct=v["stop"],
-            horizon=v["horizon"],
-            use_sma50_exit=v["sma50_exit"],
+            min_turnover_cr=10.0,
+            crash_mode=v["crash"],
             slippage_one_way=slip,
             liquid_yield_pa=v["liquid"],
-            leader_map=leader_map,
-            require_leader=v["require_leader"],
-            uptrend_dates=nifty_uptrend_dates,
-            uptrend_prob_threshold=v["uptrend_prob"],
-            require_nifty_uptrend=v["req_nifty"],
         )
-        m_ho, _, tr_ho, open_ho = run_mtm_backtest(start_date=holdout_start, end_date=max_sig_date, **common)
-        m_full, _, _, _ = run_mtm_backtest(start_date=min_sig_date, end_date=max_sig_date, **common)
+        m_full, eq_full, _, _ = run_v6_stress_test(start_date=min_sig_date, end_date=max_sig_date, **common)
+        m_ho, _, _, open_ho = run_v6_stress_test(start_date=holdout_start, end_date=max_sig_date, **common)
 
-        ho_rows.append({"name": v["name"], **m_ho})
         full_rows.append({"name": v["name"], **m_full})
+        ho_rows.append({"name": v["name"], **m_ho})
 
-        if idx_v == 5:  # Variant 6: Momentum Leaders + Nifty>50DMA (50 DMA Trail)
-            mom_trail_ho_trades = tr_ho
-            mom_trail_open = open_ho
+        if v["liquid"] == 0.0 and m_full["calmar"] > best_calmar:
+            best_calmar = m_full["calmar"]
+            best_name = v["name"]
+            best_eq = eq_full
+            best_open = open_ho
 
         print(
             f"  [{idx_v+1}/{len(variants)}] {v['name']}: "
-            f"HO Trades={m_ho['trades']} (Sep-Nov26={m_ho['sep_nov_26']}), "
-            f"CAGR={m_ho['cagr']:.1%}, Sharpe={m_ho['sharpe']:.2f}, MaxDD={m_ho['max_dd']:.1%} | "
-            f"2020-26 CAGR={m_full['cagr']:.1%}, MaxDD={m_full['max_dd']:.1%}",
+            f"7Y CAGR={m_full['cagr']:.1%}, MaxDD={m_full['max_dd']:.1%} ({m_full['dd_date']}), Calmar={m_full['calmar']:.2f} | "
+            f"HO CAGR={m_ho['cagr']:.1%}, MaxDD={m_ho['max_dd']:.1%}",
             flush=True,
         )
 
     def build_table(rows: list[dict]) -> list[str]:
         out = [
-            "| Variant | Closed | Open | Sep-Nov '26 | Win% | Avg Ret | PF | Gap SL | CAGR | Sharpe | Calmar | Max DD | Util | Nifty CAGR |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Variant | Closed | Win% | Avg Ret | PF | Gap SL | CAGR | Sharpe | Sortino | Calmar | Max DD | DD Trough | Util | Nifty CAGR |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|",
         ]
         for r in rows:
             out.append(
-                f"| {r['name']} | {r['trades']} | {r['open_now']} | {r['sep_nov_26']} | "
-                f"{r['win_rate']:.1%} | {r['avg_net_ret']:.2%} | {r['pf']:.2f} | {r['gap_stops']} | "
-                f"{r['cagr']:.1%} | {r['sharpe']:.2f} | {r['calmar']:.2f} | {r['max_dd']:.1%} | "
+                f"| {r['name']} | {r['trades']} | {r['win_rate']:.1%} | {r['avg_net_ret']:.2%} | "
+                f"{r['pf']:.2f} | {r['gap_stops']} | {r['cagr']:.1%} | {r['sharpe']:.2f} | "
+                f"{r['sortino']:.2f} | {r['calmar']:.2f} | **{r['max_dd']:.1%}** | {r['dd_date']} | "
                 f"{r['avg_util']:.1%} | {r['bench_cagr']:.1%} |"
             )
         return out
 
     lines = [
-        "# Step 4A Master Comparison: ML 22d vs 55d Stretch vs Pure Momentum Leaders",
+        "# Step 4A Variant 6 Drawdown Stress Test (100% Out-of-Sample Rules)",
         f"- **Runtime:** {time.time() - t0:.1f}s | **Capital:** ₹{args.capital:,.0f} | **Slippage:** {args.slippage_bps:.0f} bps/side (~0.54% RT)",
-        "- **Quality Leader Filter:** `>= 250 trading days` (no fresh IPOs), `Close > 50 & 200 DMA`, `within 20% of 52W High`, `6M Return > 0`",
-        "- **Momentum Ranking:** `(0.5 * 6M_Ret + 0.5 * 3M_Ret) / (6M_Ann_Vol + 0.05)` | **50 DMA Exit:** Triggered on `Close < 50 DMA`, executed realistically at next-day Open.",
+        "- **Entry Gate:** `Nifty > 50 DMA`, `>= 250d` listed, `Close > 50 & 200 DMA`, `within 20% of 52W High`, `6M Ret > 0`, `20d Med TO >= ₹10 Cr`, `Max 2/Sector`",
+        "- **Normal Exit:** Initial hard stop (`-10%` or `-8%`) or `Close < 50 DMA` (executed next-day Open). Crash modes tighten or liquidate on Nifty breakdown.",
         "",
-        f"## 1. True Out-of-Sample Holdout ({holdout_start.date()} to {max_sig_date.date()})",
-        *build_table(ho_rows),
-        "",
-        f"## 2. Full 7-Year Window ({min_sig_date.date()} to {max_sig_date.date()})",
-        "_Note: Variants 1–3 (ML) are in-sample before 2025-04-27. **Variants 4–7 (Pure Momentum Leaders) are 100% Out-of-Sample across all 7 years.**_",
+        f"## 1. Full 7-Year Out-of-Sample Stress Test ({min_sig_date.date()} to {max_sig_date.date()})",
         *build_table(full_rows),
         "",
-        "## 3. Sample Institutional Leader Trades (Variant 6: Jul–Dec 2026)",
+        f"## 2. Recent Holdout Window ({holdout_start.date()} to {max_sig_date.date()})",
+        *build_table(ho_rows),
     ]
 
-    if not mom_trail_ho_trades.empty:
-        recent = mom_trail_ho_trades.loc[mom_trail_ho_trades["entry_date"] >= pd.Timestamp("2026-07-01")].copy()
-        if not recent.empty:
-            lines.extend(
-                [
-                    "### Closed Trades (Entered Jul–Dec 2026)",
-                    "| Entry Date | Exit Date | Symbol | Sector | Days | Entry (₹) | Exit (₹) | Reason | Net Ret | Net P&L (₹) |",
-                    "|---|---|---|---|---:|---:|---:|---|---:|---:|",
-                ]
-            )
-            for r in recent.itertuples(index=False):
-                lines.append(
-                    f"| {r.entry_date.date()} | {r.exit_date.date()} | **{r.symbol}** | {r.sector} | "
-                    f"{r.days_held} | {r.entry_px:.2f} | {r.exit_px:.2f} | {r.exit_reason} | "
-                    f"{r.net_ret:+.2%} | ₹{r.net_pnl:,.0f} |"
-                )
-
-    if mom_trail_open:
+    if not best_eq.empty:
+        eq = best_eq.copy()
+        eq["year"] = pd.to_datetime(eq["date"]).dt.year
         lines.extend(
             [
                 "",
-                f"### Currently Open Positions (as of {max_sig_date.date()})",
+                f"## 3. Year-by-Year MTM Performance — Best 7Y Calmar ({best_name})",
+                "| Year | Start NAV (₹) | End NAV (₹) | Yearly Return | Intra-Year Max DD | Avg Util |",
+                "|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for yr, grp in eq.groupby("year"):
+            start_nav = grp["nav"].iloc[0]
+            end_nav = grp["nav"].iloc[-1]
+            yr_ret = (end_nav / start_nav) - 1.0
+            yr_dd = ((grp["nav"] / grp["nav"].cummax()) - 1.0).min()
+            lines.append(
+                f"| {yr} | ₹{start_nav:,.0f} | ₹{end_nav:,.0f} | {yr_ret:+.1%} | {yr_dd:.1%} | {grp['utilization'].mean():.1%} |"
+            )
+
+    if best_open:
+        lines.extend(
+            [
+                "",
+                f"## 4. Currently Open Leaders in {best_name} (as of {max_sig_date.date()})",
                 "| Entry Date | Symbol | Sector | Days | Entry (₹) | CMP (₹) | Stop (₹) | Unrealized |",
                 "|---|---|---|---:|---:|---:|---:|---:|",
             ]
         )
-        for p in mom_trail_open:
+        for p in best_open:
             unr = (p["last_close"] / p["entry_px"]) - 1.0
             lines.append(
                 f"| {p['entry_date'].date()} | **{p['symbol']}** | {p['sector']} | "
