@@ -33,7 +33,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -q numpy pandas pyarrow
+        run: pip install pandas numpy pyarrow lightgbm scikit-learn
 
       - name: Run Step 4A Exact MTM Backtest
         run: |
