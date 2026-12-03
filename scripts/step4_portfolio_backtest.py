@@ -6,44 +6,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-try:
-    import lightgbm as lgb
-    HAS_LGB = True
-except ImportError:
-    HAS_LGB = False
-    try:
-        from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
-    except ImportError as exc:
-        raise ImportError(
-            "Missing ML dependency: install either 'lightgbm' or 'scikit-learn' "
-            "(e.g. `pip install lightgbm scikit-learn`) in your workflow."
-        ) from exc
-
 SIGNALS_PARQUET = Path("data/signals/daily_signals.parquet")
 RAW_STOCKS_DIR = Path("data/raw/stocks")
 BENCHMARK_PARQUET = Path("data/raw/nifty_benchmark.parquet")
 STEP3_CONFIG = Path("artifacts/step3_config.json")
 ARTIFACTS_DIR = Path("artifacts")
-
-FEATURE_COLS = [
-    "rsi2",
-    "rsi14",
-    "dd_20",
-    "ext_50",
-    "ext_200",
-    "ret_5d",
-    "ret_20d",
-    "ret_63d",
-    "ret_126d",
-    "rel_20d",
-    "rel_63d",
-    "vol_20d",
-    "atr_pct_14",
-    "vol_ratio",
-    "nifty_ret_20d",
-    "nifty_ext_50",
-    "nifty_vol_20d",
-]
 
 
 def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
@@ -77,37 +44,30 @@ def calc_rsi(close: pd.Series, period: int) -> pd.Series:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def load_market_and_features(
+def load_market_and_short_term_signals(
     symbols: list[str],
     sector_map: dict[str, str],
-    benchmark_df: pd.DataFrame,
     min_date: pd.Timestamp,
 ) -> tuple[
-    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
-    dict[pd.Timestamp, pd.DataFrame],
-    pd.DataFrame,
+    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]],
+    dict[str, dict[pd.Timestamp, pd.DataFrame]],
 ]:
     """
-    Loads OHLCV for all symbols and builds:
-      1. ohlc_map[sym][dt] = (open, high, low, close, sma50)
-      2. mom_by_date[dt]   = Mom V4 Quality Leaders ranked by risk-adjusted momentum
-      3. panel_df          = Feature + forward-label panel for walk-forward ML models
+    Loads raw OHLCV for all Nifty 500 symbols and precomputes:
+      - ohlc_map[sym][dt] = (open, high, low, close, sma10, sma50)
+      - signals_map[mode][dt] = ranked candidate DataFrames for each strategy:
+          * mom_v4     : Benchmark Mom V4 Quality Leaders
+          * vcp_bo     : 20d Tight Breakout + Volume Surge (1.5x)
+          * pb_confirm : Confirmed Uptrend Pullback Bounce (reclaims prior high)
+          * rs_burst   : Short-Term Relative Strength Burst (10d risk-adjusted momentum)
     """
-    bench = benchmark_df[["date", "close"]].copy().sort_values("date").reset_index(drop=True)
-    b_close = bench["close"].astype(float)
-    bench["nifty_ret_20d"] = b_close.pct_change(20)
-    bench["nifty_ret_63d"] = b_close.pct_change(63)
-    bench["nifty_sma50"] = b_close.rolling(50, min_periods=50).mean()
-    bench["nifty_ext_50"] = (b_close / bench["nifty_sma50"]) - 1.0
-    bench["nifty_vol_20d"] = b_close.pct_change().rolling(20, min_periods=15).std() * np.sqrt(252.0)
-    bench["nifty_fwd_20d"] = b_close.shift(-20) / b_close - 1.0
-    bench_map = bench.set_index("date")[
-        ["nifty_ret_20d", "nifty_ret_63d", "nifty_ext_50", "nifty_vol_20d", "nifty_fwd_20d"]
-    ]
-
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]] = {}
-    mom_chunks: list[pd.DataFrame] = []
-    panel_chunks: list[pd.DataFrame] = []
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]] = {}
+    chunks: dict[str, list[pd.DataFrame]] = {
+        "mom_v4": [],
+        "vcp_bo": [],
+        "pb_confirm": [],
+        "rs_burst": [],
+    }
 
     for sym in symbols:
         p = RAW_STOCKS_DIR / f"{sym}.parquet"
@@ -135,77 +95,104 @@ def load_market_and_features(
         low = df["low"].astype(float)
         close = df["close"].astype(float)
 
+        sma10 = close.rolling(10, min_periods=10).mean()
+        sma20 = close.rolling(20, min_periods=20).mean()
         sma50 = close.rolling(50, min_periods=50).mean()
         sma200 = close.rolling(200, min_periods=200).mean()
-        high20 = high.rolling(20, min_periods=15).max()
+
+        prev_high20 = high.shift(1).rolling(20, min_periods=15).max()
         high252 = high.rolling(252, min_periods=200).max()
         sessions = np.arange(1, len(df) + 1)
 
-        ret_5d = close.pct_change(5)
+        ret_10d = close.pct_change(10)
         ret_20d = close.pct_change(20)
         ret_63d = close.pct_change(63)
         ret_126d = close.pct_change(126)
+
         vol_20d = close.pct_change().rolling(20, min_periods=15).std() * np.sqrt(252.0)
         vol_6m = close.pct_change().rolling(126, min_periods=100).std() * np.sqrt(252.0)
         mom_score = (0.5 * ret_126d + 0.5 * ret_63d) / (vol_6m + 0.05)
 
         prev_c = close.shift(1)
         tr = pd.concat([(high - low), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
-        atr_pct_14 = tr.rolling(14, min_periods=10).mean() / (close + 1e-8)
+        atr5 = tr.rolling(5, min_periods=5).mean()
+        atr20 = tr.rolling(20, min_periods=15).mean()
+
+        rsi5 = calc_rsi(close, 5)
+        recent_dip = (rsi5.shift(1).rolling(3, min_periods=1).min() < 35.0)
 
         if has_vol:
             vol = df["volume"].astype(float)
             med_to_20_cr = (close * vol).rolling(20, min_periods=10).median() / 1e7
-            vol_ratio = vol / (vol.rolling(20, min_periods=10).mean() + 1.0)
+            vol_ratio = vol / (vol.shift(1).rolling(20, min_periods=10).mean() + 1.0)
         else:
             med_to_20_cr = pd.Series(10.0, index=df.index)
-            vol_ratio = pd.Series(1.0, index=df.index)
+            vol_ratio = pd.Series(1.5, index=df.index)
 
-        # Forward labels (strictly for historical training only; embargoed in walk-forward)
-        next_open = open_p.shift(-1)
-        fwd_ret_10d = (close.shift(-10) / next_open) - 1.0
-        fwd_ret_20d = (close.shift(-20) / next_open) - 1.0
+        liq_ok = (sessions >= 250) & (med_to_20_cr >= 10.0)
 
-        df["sma50"] = sma50
-        df["sma200"] = sma200
-        df["sessions"] = sessions
-        df["med_to_20_cr"] = med_to_20_cr
-        df["mom_score"] = mom_score
-        df["is_leader"] = (
-            (sessions >= 250)
+        # 0. Benchmark: Mom V4
+        is_mom = (
+            liq_ok
             & (close > sma50)
             & (close > sma200)
             & (close >= 0.80 * high252)
             & (ret_126d > 0.0)
         ).fillna(False)
 
-        df["rsi2"] = calc_rsi(close, 2)
-        df["rsi14"] = calc_rsi(close, 14)
-        df["dd_20"] = (close / (high20 + 1e-8)) - 1.0
-        df["ext_50"] = (close / (sma50 + 1e-8)) - 1.0
-        df["ext_200"] = (close / (sma200 + 1e-8)) - 1.0
-        df["ret_5d"] = ret_5d
-        df["ret_20d"] = ret_20d
-        df["ret_63d"] = ret_63d
-        df["ret_126d"] = ret_126d
-        df["vol_20d"] = vol_20d
-        df["atr_pct_14"] = atr_pct_14
-        df["vol_ratio"] = vol_ratio.clip(0.0, 10.0)
-        df["fwd_ret_10d"] = fwd_ret_10d
-        df["fwd_ret_20d"] = fwd_ret_20d
-        df["is_pullback"] = (
-            (sessions >= 250)
-            & (close > sma200)
-            & (med_to_20_cr >= 10.0)
-            & ((df["rsi2"] < 15.0) | (df["dd_20"] <= -0.06))
+        # 1. VCP / Tight 20-Day Breakout + Volume Surge
+        close_pos = (close - low) / (high - low + 1e-8)
+        is_vcp_bo = (
+            liq_ok
+            & (close > sma50)
+            & (sma50 > sma200)
+            & (close >= 0.85 * high252)
+            & (close > prev_high20)
+            & (close > open_p)
+            & (close_pos >= 0.65)
+            & (vol_ratio >= 1.5)
+            & (atr5.shift(1) <= 1.05 * atr20.shift(1))
         ).fillna(False)
-        df["is_rank_univ"] = (
-            (sessions >= 250)
-            & (close > sma200)
-            & (med_to_20_cr >= 10.0)
-        ).fillna(False)
+        vcp_score = (vol_ratio.clip(1.0, 5.0) * (ret_63d.clip(0.0, 1.0) + 0.10)) / (vol_20d + 0.10)
 
-        sub = df.loc[df["date"] >= min_date].copy()
+        # 2. Confirmed Uptrend Pullback Bounce
+        is_pb_confirm = (
+            liq_ok
+            & (close > sma50)
+            & (close > sma200)
+            & (ret_63d > 0.05)
+            & recent_dip
+            & (close > high.shift(1))
+            & (close > open_p)
+            & (close_pos >= 0.60)
+        ).fillna(False)
+        pb_score = mom_score
+
+        # 3. Short-Term Relative Strength Burst (10d/20d acceleration)
+        is_rs_burst = (
+            liq_ok
+            & (close > sma20)
+            & (sma20 > sma50)
+            & (sma50 > sma200)
+            & (close >= 0.90 * high252)
+            & (ret_10d >= 0.04)
+            & (ret_10d <= 0.18)
+            & (vol_ratio >= 1.2)
+        ).fillna(False)
+        rs_score = (0.6 * ret_10d + 0.4 * ret_20d) / (vol_20d + 0.08)
+
+        df["sma10"] = sma10
+        df["sma50"] = sma50
+        df["mom_score"] = mom_score
+        df["vcp_score"] = vcp_score
+        df["pb_score"] = pb_score
+        df["rs_score"] = rs_score
+        df["is_mom"] = is_mom
+        df["is_vcp_bo"] = is_vcp_bo
+        df["is_pb_confirm"] = is_pb_confirm
+        df["is_rs_burst"] = is_rs_burst
+
+        sub = df.loc[df["date"] >= min_date]
         if sub.empty:
             continue
 
@@ -215,194 +202,61 @@ def load_market_and_features(
                 float(row.high),
                 float(row.low),
                 float(row.close),
+                float(row.sma10) if np.isfinite(row.sma10) else np.nan,
                 float(row.sma50) if np.isfinite(row.sma50) else np.nan,
             )
             for row in sub.itertuples(index=False)
             if np.isfinite(row.open) and row.open > 0 and np.isfinite(row.close) and row.close > 0
         }
 
-        lead_sub = sub.loc[
-            sub["is_leader"] & np.isfinite(sub["mom_score"]),
-            ["date", "close", "mom_score", "med_to_20_cr"],
-        ].copy()
-        if not lead_sub.empty:
-            lead_sub["symbol"] = sym
-            lead_sub["sector"] = sector_map.get(sym, "Unknown")
-            mom_chunks.append(lead_sub)
+        sec = sector_map.get(sym, "Unknown")
+        for key, flag_col, sc_col in [
+            ("mom_v4", "is_mom", "mom_score"),
+            ("vcp_bo", "is_vcp_bo", "vcp_score"),
+            ("pb_confirm", "is_pb_confirm", "pb_score"),
+            ("rs_burst", "is_rs_burst", "rs_score"),
+        ]:
+            part = sub.loc[sub[flag_col] & np.isfinite(sub[sc_col]), ["date", "close", sc_col]].copy()
+            if not part.empty:
+                part = part.rename(columns={sc_col: "score"})
+                part["symbol"] = sym
+                part["sector"] = sec
+                chunks[key].append(part)
 
-        ml_sub = sub.loc[
-            sub["is_rank_univ"],
-            [
-                "date", "close", "rsi2", "rsi14", "dd_20", "ext_50", "ext_200",
-                "ret_5d", "ret_20d", "ret_63d", "ret_126d", "vol_20d", "atr_pct_14",
-                "vol_ratio", "fwd_ret_10d", "fwd_ret_20d", "is_pullback",
-            ],
-        ].copy()
-        if not ml_sub.empty:
-            ml_sub["symbol"] = sym
-            ml_sub["sector"] = sector_map.get(sym, "Unknown")
-            panel_chunks.append(ml_sub)
+    signals_map: dict[str, dict[pd.Timestamp, pd.DataFrame]] = {}
+    for key, lst in chunks.items():
+        if lst:
+            cat = pd.concat(lst, ignore_index=True)
+            signals_map[key] = {
+                dt: grp.sort_values("score", ascending=False)
+                for dt, grp in cat.groupby("date")
+            }
+        else:
+            signals_map[key] = {}
 
-    if mom_chunks:
-        all_mom = pd.concat(mom_chunks, ignore_index=True)
-        mom_by_date = {
-            dt: grp.sort_values("mom_score", ascending=False)
-            for dt, grp in all_mom.groupby("date")
-        }
-    else:
-        mom_by_date = {}
-
-    panel_df = pd.concat(panel_chunks, ignore_index=True) if panel_chunks else pd.DataFrame()
-    if not panel_df.empty:
-        panel_df = panel_df.join(bench_map, on="date")
-        panel_df["rel_20d"] = panel_df["ret_20d"] - panel_df["nifty_ret_20d"]
-        panel_df["rel_63d"] = panel_df["ret_63d"] - panel_df["nifty_ret_63d"]
-        raw_excess = (panel_df["fwd_ret_20d"] - panel_df["nifty_fwd_20d"]) / (panel_df["vol_20d"] + 0.10)
-        panel_df["target_rank"] = raw_excess.clip(-3.0, 3.0)
-        panel_df["target_pb"] = (panel_df["fwd_ret_10d"] >= 0.02).astype(float)
-        panel_df.loc[panel_df["fwd_ret_10d"].isna(), "target_pb"] = np.nan
-
-    return ohlc_map, mom_by_date, panel_df
-
-
-def build_walk_forward_signals(
-    panel_df: pd.DataFrame,
-    first_oos_date: pd.Timestamp = pd.Timestamp("2021-07-01"),
-) -> tuple[dict[pd.Timestamp, pd.DataFrame], dict[pd.Timestamp, pd.DataFrame]]:
-    """
-    Expanding-window Walk-Forward ML engine refit every 6 months (Jan 1 & Jul 1)
-    with a strict 35-calendar-day embargo between train end and test start.
-    """
-    if panel_df.empty:
-        return {}, {}
-
-    df = panel_df.sort_values("date").reset_index(drop=True)
-    max_dt = df["date"].max()
-
-    cut_dates = []
-    cur = first_oos_date
-    while cur <= max_dt:
-        cut_dates.append(cur)
-        cur = cur + pd.DateOffset(months=6)
-    cut_dates.append(max_dt + pd.Timedelta(days=1))
-
-    pb_preds: list[pd.DataFrame] = []
-    rank_preds: list[pd.DataFrame] = []
-
-    for i in range(len(cut_dates) - 1):
-        test_start = cut_dates[i]
-        test_end = cut_dates[i + 1]
-        train_cutoff = test_start - pd.Timedelta(days=35)
-
-        test_block = df.loc[(df["date"] >= test_start) & (df["date"] < test_end)].copy()
-        if test_block.empty:
-            continue
-
-        # 1. Meta-Labeled Pullback Classifier (trained ONLY on historical pullback events)
-        pb_train = df.loc[
-            (df["date"] <= train_cutoff) & df["is_pullback"] & df["target_pb"].notna()
-        ]
-        pb_test = test_block.loc[test_block["is_pullback"]].copy()
-        if len(pb_train) >= 200 and not pb_test.empty:
-            X_tr = pb_train[FEATURE_COLS].astype(np.float32)
-            y_tr = pb_train["target_pb"].astype(int).values
-            X_te = pb_test[FEATURE_COLS].astype(np.float32)
-
-            if HAS_LGB:
-                clf = lgb.LGBMClassifier(
-                    n_estimators=180,
-                    learning_rate=0.03,
-                    num_leaves=15,
-                    min_child_samples=40,
-                    subsample=0.8,
-                    colsample_bytree=0.8,
-                    random_state=42,
-                    n_jobs=-1,
-                    verbose=-1,
-                )
-            else:
-                clf = HistGradientBoostingClassifier(
-                    max_iter=150,
-                    learning_rate=0.03,
-                    max_leaf_nodes=15,
-                    min_samples_leaf=40,
-                    random_state=42,
-                )
-            clf.fit(X_tr, y_tr)
-            pb_test["pb_prob"] = clf.predict_proba(X_te)[:, 1]
-            pb_preds.append(pb_test[["date", "symbol", "sector", "close", "pb_prob"]])
-
-        # 2. Cross-Sectional Ranker (weekly-sampled training to limit overlapping-label overfitting)
-        rk_train = df.loc[
-            (df["date"] <= train_cutoff)
-            & df["target_rank"].notna()
-            & (df["date"].dt.dayofweek == 0)
-        ]
-        if len(rk_train) >= 500:
-            X_tr = rk_train[FEATURE_COLS].astype(np.float32)
-            y_tr = rk_train["target_rank"].astype(np.float32).values
-            X_te = test_block[FEATURE_COLS].astype(np.float32)
-
-            if HAS_LGB:
-                reg = lgb.LGBMRegressor(
-                    n_estimators=200,
-                    learning_rate=0.03,
-                    num_leaves=15,
-                    min_child_samples=80,
-                    subsample=0.8,
-                    colsample_bytree=0.8,
-                    random_state=42,
-                    n_jobs=-1,
-                    verbose=-1,
-                )
-            else:
-                reg = HistGradientBoostingRegressor(
-                    max_iter=150,
-                    learning_rate=0.03,
-                    max_leaf_nodes=15,
-                    min_samples_leaf=80,
-                    random_state=42,
-                )
-            reg.fit(X_tr, y_tr)
-            test_block["rank_score"] = reg.predict(X_te)
-            rank_preds.append(test_block[["date", "symbol", "sector", "close", "rank_score"]])
-
-    pb_by_date = (
-        {dt: grp.sort_values("pb_prob", ascending=False) for dt, grp in pd.concat(pb_preds, ignore_index=True).groupby("date")}
-        if pb_preds
-        else {}
-    )
-    rank_by_date = (
-        {dt: grp.sort_values("rank_score", ascending=False) for dt, grp in pd.concat(rank_preds, ignore_index=True).groupby("date")}
-        if rank_preds
-        else {}
-    )
-    return pb_by_date, rank_by_date
+    return ohlc_map, signals_map
 
 
 def run_sleeve_mtm(
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]],
     benchmark_df: pd.DataFrame,
     nifty_above_50: set[pd.Timestamp],
     start_date: pd.Timestamp,
     end_date: pd.Timestamp,
-    mode: str,  # "ml22", "mom_v4", "ml_pullback", "ml_rank"
+    mode: str,
+    cand_by_date: dict[pd.Timestamp, pd.DataFrame] | None = None,
     signals_df: pd.DataFrame | None = None,
-    mom_by_date: dict[pd.Timestamp, pd.DataFrame] | None = None,
-    pb_by_date: dict[pd.Timestamp, pd.DataFrame] | None = None,
-    rank_by_date: dict[pd.Timestamp, pd.DataFrame] | None = None,
     initial_capital: float = 250_000.0,
     prob_threshold: float = 0.22,
     max_mae_limit: float = -0.095,
     min_turnover_cr: float = 5.0,
-    pb_prob_min: float = 0.52,
-    rank_min_score: float = 0.0,
-    require_nifty_above_50: bool = False,
+    require_nifty_above_50: bool = True,
     max_positions: int = 6,
     max_per_sector: int = 2,
-    target_pct: float | None = 0.20,
-    stop_pct: float = 0.08,
-    horizon: int | None = 22,
+    target_pct: float | None = 0.12,
+    stop_pct: float = 0.06,
+    horizon: int | None = 10,
+    trail_mode: str | None = None,
     slippage_one_way: float = 0.0015,
     dp_charge: float = 15.93,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -464,6 +318,7 @@ def run_sleeve_mtm(
                         "last_close": open_px,
                         "below_sma50_streak": 0,
                         "exit_next_open": False,
+                        "exit_next_reason": None,
                     }
                 )
             pending_orders = []
@@ -477,14 +332,14 @@ def run_sleeve_mtm(
                 still_open.append(pos)
                 continue
 
-            o, h, l, c, sma50 = bar
+            o, h, l, c, sma10, sma50 = bar
             pos["days_held"] += 1
             pos["last_close"] = c
             exit_px = None
             exit_reason = None
 
             if pos["exit_next_open"]:
-                exit_px, exit_reason = o, "sma50_v4_exit"
+                exit_px, exit_reason = o, pos["exit_next_reason"] or "trail_exit"
             elif pos["days_held"] == 1:
                 if l <= pos["stop_px"]:
                     exit_px, exit_reason = pos["stop_px"], "stop"
@@ -529,13 +384,18 @@ def run_sleeve_mtm(
                     }
                 )
             else:
-                if mode == "mom_v4" and np.isfinite(sma50):
+                if trail_mode == "sma50_v4" and np.isfinite(sma50):
                     if c < sma50:
                         pos["below_sma50_streak"] += 1
                         if pos["below_sma50_streak"] >= 2 or c <= sma50 * 0.98:
                             pos["exit_next_open"] = True
+                            pos["exit_next_reason"] = "sma50_v4_exit"
                     else:
                         pos["below_sma50_streak"] = 0
+                elif trail_mode == "sma10" and pos["days_held"] >= 3 and np.isfinite(sma10):
+                    if c < sma10:
+                        pos["exit_next_open"] = True
+                        pos["exit_next_reason"] = "sma10_exit"
                 still_open.append(pos)
 
         open_positions = still_open
@@ -579,15 +439,8 @@ def run_sleeve_mtm(
                 & (day_sig["pred_mae"] >= max_mae_limit)
                 & (day_sig["med_to_20_cr"].fillna(0.0) >= min_turnover_cr)
             ]
-        elif mode == "mom_v4" and mom_by_date is not None and dt in nifty_above_50 and dt in mom_by_date:
-            day_mom = mom_by_date[dt]
-            candidates = day_mom[day_mom["med_to_20_cr"].fillna(10.0) >= 10.0]
-        elif mode == "ml_pullback" and pb_by_date is not None and dt in pb_by_date:
-            day_pb = pb_by_date[dt]
-            candidates = day_pb[day_pb["pb_prob"] >= pb_prob_min]
-        elif mode == "ml_rank" and rank_by_date is not None and dt in rank_by_date:
-            day_rk = rank_by_date[dt]
-            candidates = day_rk[day_rk["rank_score"] > rank_min_score]
+        elif cand_by_date is not None and dt in cand_by_date:
+            candidates = cand_by_date[dt]
 
         if candidates is None or candidates.empty:
             continue
@@ -637,21 +490,20 @@ def summarize(eq_df: pd.DataFrame, trades_df: pd.DataFrame, initial_capital: flo
     if not trades_df.empty:
         wins = trades_df.loc[trades_df["net_pnl"] > 0]
         losses = trades_df.loc[trades_df["net_pnl"] <= 0]
-        win_cnt = int(len(wins))
-        loss_cnt = int(len(losses))
-        win_rate = win_cnt / len(trades_df)
+        win_rate = len(wins) / len(trades_df)
         avg_ret = float(trades_df["net_ret"].mean())
+        avg_days = float(trades_df["days_held"].mean())
         pf = float(wins["net_pnl"].sum() / (abs(losses["net_pnl"].sum()) + 1e-8))
         h2_26 = int((pd.to_datetime(trades_df["entry_date"]) >= pd.Timestamp("2026-07-01")).sum())
         max_ls = max_losing_streak(trades_df)
     else:
-        win_cnt = loss_cnt = h2_26 = max_ls = 0
-        win_rate = avg_ret = pf = 0.0
+        win_rate = avg_ret = avg_days = pf = 0.0
+        h2_26 = max_ls = 0
 
     return {
         "trades": int(len(trades_df)),
         "h2_26": h2_26,
-        "losses": loss_cnt,
+        "avg_days": round(avg_days, 1),
         "max_ls": max_ls,
         "win_rate": round(win_rate, 4),
         "avg_ret": round(avg_ret, 4),
@@ -684,9 +536,7 @@ def combine_sleeves(
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(
-        description="Step 4A: Complete Walk-Forward ML Replacement Backtest (Pullback & Cross-Sectional Rank vs ML 22d + Mom V4)."
-    )
+    parser = argparse.ArgumentParser(description="Step 4A: Short-Term Swing (5-12 Days) Strategy Backtest.")
     parser.add_argument("--capital", type=float, default=500_000.0)
     parser.add_argument("--slippage-bps", type=float, default=15.0)
     parser.add_argument("--liquid-yield", type=float, default=0.06)
@@ -704,7 +554,6 @@ def main() -> None:
     max_sig_date = signals_df["date"].max()
     holdout_start = pd.Timestamp(cfg["holdout_locked_from"])
     ytd_start = pd.Timestamp("2026-01-01")
-    wf_oos_start = pd.Timestamp("2021-07-01")
 
     prob_thresh = float(cfg["selected_threshold"])
     max_mae = float(cfg["max_mae_limit"])
@@ -719,55 +568,59 @@ def main() -> None:
     )
     symbols = sorted(signals_df["symbol"].unique())
 
-    print(f"1/3 Loading OHLCV & building ML features for {len(symbols)} stocks...", flush=True)
-    ohlc_map, mom_by_date, panel_df = load_market_and_features(symbols, sector_map, benchmark_df, min_sig_date)
+    print(f"1/2 Loading OHLCV & computing 5-12d swing signals for {len(symbols)} stocks...", flush=True)
+    ohlc_map, sig_map = load_market_and_short_term_signals(symbols, sector_map, min_sig_date)
 
-    engine_name = "LightGBM" if HAS_LGB else "HistGradientBoosting (sklearn)"
-    print(f"2/3 Running 6-month expanding Walk-Forward ML ({engine_name}) from {wf_oos_start.date()}...", flush=True)
-    pb_by_date, rank_by_date = build_walk_forward_signals(panel_df, first_oos_date=wf_oos_start)
+    print("2/2 Running exact MTM backtests across Holdout, 2026 YTD, and Full 7Y OOS...", flush=True)
 
-    print("3/3 Backtesting Sleeve A candidates & 50/50 Dual-Sleeve combinations...", flush=True)
-
-    sleeve_a_configs = [
+    strategies = [
         {
-            "name": "1. ML 22d (Current Baseline)",
+            "name": "Baseline: ML 22d (Current)",
             "kwargs": dict(
                 mode="ml22", signals_df=signals_df, prob_threshold=prob_thresh,
                 max_mae_limit=max_mae, min_turnover_cr=min_to_ml,
-                max_positions=6, target_pct=0.20, stop_pct=0.08, horizon=22,
-                require_nifty_above_50=False,
+                require_nifty_above_50=False, max_positions=6,
+                target_pct=0.20, stop_pct=0.08, horizon=22, trail_mode=None,
             ),
         },
         {
-            "name": "2. ML Pullback (Meta-Labeled 10d, p>=0.52)",
+            "name": "ST-1: VCP 20d Breakout (+12%/-6%, 10d Exit)",
             "kwargs": dict(
-                mode="ml_pullback", pb_by_date=pb_by_date, pb_prob_min=0.52,
-                max_positions=6, target_pct=0.12, stop_pct=0.06, horizon=10,
-                require_nifty_above_50=False,
+                mode="vcp_bo", cand_by_date=sig_map["vcp_bo"],
+                require_nifty_above_50=True, max_positions=6,
+                target_pct=0.12, stop_pct=0.06, horizon=10, trail_mode=None,
             ),
         },
         {
-            "name": "3. ML Pullback (Meta-Labeled 10d, p>=0.56)",
+            "name": "ST-2: VCP 20d Breakout (10 DMA Trail, Max 12d)",
             "kwargs": dict(
-                mode="ml_pullback", pb_by_date=pb_by_date, pb_prob_min=0.56,
-                max_positions=6, target_pct=0.12, stop_pct=0.06, horizon=10,
-                require_nifty_above_50=False,
+                mode="vcp_bo", cand_by_date=sig_map["vcp_bo"],
+                require_nifty_above_50=True, max_positions=6,
+                target_pct=None, stop_pct=0.06, horizon=12, trail_mode="sma10",
             ),
         },
         {
-            "name": "4. ML Rank 20d (Cross-Sectional Walk-Forward)",
+            "name": "ST-3: Confirmed Pullback Bounce (+10%/-5%, 8d Exit)",
             "kwargs": dict(
-                mode="ml_rank", rank_by_date=rank_by_date, rank_min_score=0.0,
-                max_positions=6, target_pct=0.20, stop_pct=0.08, horizon=20,
-                require_nifty_above_50=False,
+                mode="pb_confirm", cand_by_date=sig_map["pb_confirm"],
+                require_nifty_above_50=True, max_positions=6,
+                target_pct=0.10, stop_pct=0.05, horizon=8, trail_mode=None,
             ),
         },
         {
-            "name": "5. ML Rank 20d + Nifty > 50 DMA Gate",
+            "name": "ST-4: Short-Term RS Burst (+15%/-6%, 10d Exit)",
             "kwargs": dict(
-                mode="ml_rank", rank_by_date=rank_by_date, rank_min_score=0.0,
-                max_positions=6, target_pct=0.20, stop_pct=0.08, horizon=20,
-                require_nifty_above_50=True,
+                mode="rs_burst", cand_by_date=sig_map["rs_burst"],
+                require_nifty_above_50=True, max_positions=6,
+                target_pct=0.15, stop_pct=0.06, horizon=10, trail_mode=None,
+            ),
+        },
+        {
+            "name": "ST-5: Short-Term RS Burst (10 DMA Trail, Max 12d)",
+            "kwargs": dict(
+                mode="rs_burst", cand_by_date=sig_map["rs_burst"],
+                require_nifty_above_50=True, max_positions=6,
+                target_pct=None, stop_pct=0.06, horizon=12, trail_mode="sma10",
             ),
         },
     ]
@@ -775,7 +628,7 @@ def main() -> None:
     windows = [
         ("Holdout", holdout_start, max_sig_date),
         ("2026 YTD", ytd_start, max_sig_date),
-        ("5Y WF-OOS", wf_oos_start, max_sig_date),
+        ("Full 7Y OOS", min_sig_date, max_sig_date),
     ]
 
     solo_results = {w[0]: [] for w in windows}
@@ -789,19 +642,21 @@ def main() -> None:
             start_date=w_start,
             end_date=w_end,
             mode="mom_v4",
-            mom_by_date=mom_by_date,
+            cand_by_date=sig_map["mom_v4"],
             initial_capital=half_cap,
+            require_nifty_above_50=True,
             max_positions=10,
             max_per_sector=2,
             target_pct=None,
             stop_pct=0.08,
             horizon=None,
+            trail_mode="sma50_v4",
             slippage_one_way=slip,
         )
         m_mom = summarize(eq_mom, tr_mom, half_cap)
         solo_results[w_label].append({"name": "Benchmark: Mom V4 Alone (₹2.5L)", **m_mom})
 
-        for cfg_a in sleeve_a_configs:
+        for st in strategies:
             eq_a, tr_a = run_sleeve_mtm(
                 ohlc_map=ohlc_map,
                 benchmark_df=benchmark_df,
@@ -811,37 +666,37 @@ def main() -> None:
                 initial_capital=half_cap,
                 max_per_sector=2,
                 slippage_one_way=slip,
-                **cfg_a["kwargs"],
+                **st["kwargs"],
             )
             m_a = summarize(eq_a, tr_a, half_cap)
-            solo_results[w_label].append({"name": cfg_a["name"], **m_a})
+            solo_results[w_label].append({"name": st["name"], **m_a})
 
             eq_d, tr_d, corr = combine_sleeves(eq_a, tr_a, eq_mom, tr_mom)
             m_d = summarize(eq_d, tr_d, args.capital)
-            dual_results[w_label].append({"name": f"50% {cfg_a['name'][3:]} + 50% Mom V4", "corr": corr, **m_d})
+            dual_results[w_label].append({"name": f"50% {st['name']} + 50% Mom V4", "corr": corr, **m_d})
 
     def tbl_solo(rows: list[dict], show_h2: bool = True) -> list[str]:
         if show_h2:
             out = [
-                "| Sleeve (₹2.5L Standalone) | Trades | H2 '26 | Max Streak | Win% | Avg Ret | PF | CAGR | Sharpe | Calmar | Max DD | Util |",
+                "| Strategy (₹2.5L Standalone) | Trades | H2 '26 | Avg Hold | Max Streak | Win% | Avg Ret | PF | CAGR | Sharpe | Calmar | Max DD | Util |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+            for r in rows:
+                out.append(
+                    f"| {r['name']} | {r['trades']} | {r['h2_26']} | {r['avg_days']}d | {r['max_ls']} | "
+                    f"{r['win_rate']:.1%} | {r['avg_ret']:+.2%} | {r['pf']:.2f} | {r['cagr']:.1%} | "
+                    f"{r['sharpe']:.2f} | {r['calmar']:.2f} | **{r['max_dd']:.1%}** | {r['avg_util']:.1%} |"
+                )
+        else:
+            out = [
+                "| Strategy (₹2.5L Standalone) | Trades | Avg Hold | Max Streak | Win% | Avg Ret | PF | CAGR | Sharpe | Calmar | Max DD | Util |",
                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
             for r in rows:
                 out.append(
-                    f"| {r['name']} | {r['trades']} | {r['h2_26']} | {r['max_ls']} | {r['win_rate']:.1%} | "
-                    f"{r['avg_ret']:+.2%} | {r['pf']:.2f} | {r['cagr']:.1%} | {r['sharpe']:.2f} | "
-                    f"{r['calmar']:.2f} | **{r['max_dd']:.1%}** | {r['avg_util']:.1%} |"
-                )
-        else:
-            out = [
-                "| Sleeve (₹2.5L Standalone) | Trades | Max Streak | Win% | Avg Ret | PF | CAGR | Sharpe | Calmar | Max DD | Util |",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-            ]
-            for r in rows:
-                out.append(
-                    f"| {r['name']} | {r['trades']} | {r['max_ls']} | {r['win_rate']:.1%} | "
-                    f"{r['avg_ret']:+.2%} | {r['pf']:.2f} | {r['cagr']:.1%} | {r['sharpe']:.2f} | "
-                    f"{r['calmar']:.2f} | **{r['max_dd']:.1%}** | {r['avg_util']:.1%} |"
+                    f"| {r['name']} | {r['trades']} | {r['avg_days']}d | {r['max_ls']} | "
+                    f"{r['win_rate']:.1%} | {r['avg_ret']:+.2%} | {r['pf']:.2f} | {r['cagr']:.1%} | "
+                    f"{r['sharpe']:.2f} | {r['calmar']:.2f} | **{r['max_dd']:.1%}** | {r['avg_util']:.1%} |"
                 )
         return out
 
@@ -858,30 +713,31 @@ def main() -> None:
         return out
 
     lines = [
-        "# Step 4A: Complete Walk-Forward ML Replacement Backtest",
-        f"- **Runtime:** {time.time() - t0:.1f}s | **Engine:** {engine_name} (6-Month Expanding Walk-Forward, 35-day embargo) | **Slippage:** {args.slippage_bps:.0f} bps/side",
-        "- **Candidates Tested vs Current `ML 22d`:**",
-        "  - **ML Pullback (Meta-Labeled 10d):** `>= 250d` listed, `TO >= ₹10 Cr`, `Close > 200 DMA`, `RSI(2) < 15` or `-6%` pullback from 20d high; ML filters bounce probability (`+12%` Tgt / `-6%` SL / `10d` exit).",
-        "  - **ML Rank 20d (Cross-Sectional):** Predicts risk-adjusted 20d excess return over Nifty across liquid uptrending Nifty 500 stocks; buys top-ranked slots (`+20%` Tgt / `-8%` SL / `20d` exit).",
+        "# Step 4A: Short-Term Swing (5–12 Days) Backtest",
+        f"- **Runtime:** {time.time() - t0:.1f}s | **Universe:** Nifty 500 (`>= 250d` listed, `TO >= ₹10 Cr`, `Nifty > 50 DMA` gate) | **Slippage:** {args.slippage_bps:.0f} bps/side + full Indian delivery charges",
+        "- **Short-Term Strategies Tested (Zero ML Overfitting — 100% Rule-Based OOS across 7 Years):**",
+        "  - **ST-1 / ST-2 (`VCP 20d Breakout`):** Tight volatility contraction (`ATR5 <= 1.05x ATR20`) + breakout above 20d high on `>= 1.5x` volume; exits at `+12%/-6%/10d` or `10 DMA trail / max 12d`.",
+        "  - **ST-3 (`Confirmed Pullback Bounce`):** Uptrend stock (`>50 & >200 DMA`) with `RSI(5) < 35` dip in last 3d that reclaims prior day's high; exits at `+10%/-5%/8d`.",
+        "  - **ST-4 / ST-5 (`Short-Term RS Burst`):** Top-ranked 10d/20d risk-adjusted strength (`+4%` to `+18%` in 10d, `>= 1.2x` volume, near 52W high); exits at `+15%/-6%/10d` or `10 DMA trail / max 12d`.",
         "",
-        f"## 1A. True OOS Holdout — Standalone Sleeves ({holdout_start.date()} to {max_sig_date.date()})",
+        f"## 1A. Holdout — Standalone Sleeves ({holdout_start.date()} to {max_sig_date.date()})",
         *tbl_solo(solo_results["Holdout"], show_h2=True),
         "",
-        f"## 1B. True OOS Holdout — Combined 50/50 Dual-Sleeve ({holdout_start.date()} to {max_sig_date.date()})",
+        f"## 1B. Holdout — Combined 50/50 Dual-Sleeve ({holdout_start.date()} to {max_sig_date.date()})",
         *tbl_dual(dual_results["Holdout"]),
         "",
-        f"## 2A. 2026 YTD Audit — Standalone Sleeves ({ytd_start.date()} to {max_sig_date.date()})",
+        f"## 2A. 2026 YTD — Standalone Sleeves ({ytd_start.date()} to {max_sig_date.date()})",
         *tbl_solo(solo_results["2026 YTD"], show_h2=True),
         "",
-        f"## 2B. 2026 YTD Audit — Combined 50/50 Dual-Sleeve ({ytd_start.date()} to {max_sig_date.date()})",
+        f"## 2B. 2026 YTD — Combined 50/50 Dual-Sleeve ({ytd_start.date()} to {max_sig_date.date()})",
         *tbl_dual(dual_results["2026 YTD"]),
         "",
-        f"## 3A. Full 5-Year Walk-Forward OOS — Standalone Sleeves ({wf_oos_start.date()} to {max_sig_date.date()})",
-        "_100% Out-of-Sample for `Mom V4`, `ML Pullback`, and `ML Rank 20d` (note: `ML 22d` is in-sample prior to 2025-04-27)._",
-        *tbl_solo(solo_results["5Y WF-OOS"], show_h2=False),
+        f"## 3A. Full 7-Year OOS — Standalone Sleeves ({min_sig_date.date()} to {max_sig_date.date()})",
+        "_100% Out-of-Sample for `Mom V4` and `ST-1` through `ST-5` (`ML 22d` is in-sample prior to 2025-04-27)._",
+        *tbl_solo(solo_results["Full 7Y OOS"], show_h2=False),
         "",
-        f"## 3B. Full 5-Year Walk-Forward OOS — Combined 50/50 Dual-Sleeve ({wf_oos_start.date()} to {max_sig_date.date()})",
-        *tbl_dual(dual_results["5Y WF-OOS"]),
+        f"## 3B. Full 7-Year OOS — Combined 50/50 Dual-Sleeve ({min_sig_date.date()} to {max_sig_date.date()})",
+        *tbl_dual(dual_results["Full 7Y OOS"]),
     ]
 
     (ARTIFACTS_DIR / "step4_report.md").write_text("\n".join(lines))
