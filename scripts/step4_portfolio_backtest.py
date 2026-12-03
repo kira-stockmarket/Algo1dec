@@ -34,39 +34,31 @@ def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.93) -
     return stt + exch_sebi + gst + (slippage * notional) + dp_charge
 
 
-def calc_rsi(close: pd.Series, period: int) -> pd.Series:
-    delta = close.diff()
-    gain = delta.clip(lower=0.0)
-    loss = -delta.clip(upper=0.0)
-    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-    rs = avg_gain / (avg_loss + 1e-10)
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def load_market_and_short_term_signals(
+def load_market_and_quick_trend_signals(
     symbols: list[str],
     sector_map: dict[str, str],
     min_date: pd.Timestamp,
 ) -> tuple[
-    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]],
+    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float, float]]],
     dict[str, dict[pd.Timestamp, pd.DataFrame]],
 ]:
     """
     Loads raw OHLCV for all Nifty 500 symbols and precomputes:
-      - ohlc_map[sym][dt] = (open, high, low, close, sma10, sma50)
-      - signals_map[mode][dt] = ranked candidate DataFrames for each strategy:
+      - ohlc_map[sym][dt] = (open, high, low, close, sma15, sma20, sma50)
+      - signals_map[mode][dt] = ranked candidate DataFrames:
           * mom_v4     : Benchmark Mom V4 Quality Leaders
-          * vcp_bo     : 20d Tight Breakout + Volume Surge (1.5x)
-          * pb_confirm : Confirmed Uptrend Pullback Bounce (reclaims prior high)
-          * rs_burst   : Short-Term Relative Strength Burst (10d risk-adjusted momentum)
+          * thrust     : Strong Stage-2 Uptrend ranked by 1M/3M risk-adjusted acceleration
+          * bo_vol     : 60-Day / 52W High Breakout + >= 1.5x Volume Surge
+          * ep_burst   : Institutional Thrust Bar (>= +4% day, >= 2.0x volume, strong close)
+          * top_fast   : Top-5 Fastest Uptrend Leaders near 52W High
     """
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]] = {}
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float, float]]] = {}
     chunks: dict[str, list[pd.DataFrame]] = {
         "mom_v4": [],
-        "vcp_bo": [],
-        "pb_confirm": [],
-        "rs_burst": [],
+        "thrust": [],
+        "bo_vol": [],
+        "ep_burst": [],
+        "top_fast": [],
     }
 
     for sym in symbols:
@@ -95,31 +87,22 @@ def load_market_and_short_term_signals(
         low = df["low"].astype(float)
         close = df["close"].astype(float)
 
-        sma10 = close.rolling(10, min_periods=10).mean()
+        sma15 = close.rolling(15, min_periods=15).mean()
         sma20 = close.rolling(20, min_periods=20).mean()
         sma50 = close.rolling(50, min_periods=50).mean()
         sma200 = close.rolling(200, min_periods=200).mean()
 
-        prev_high20 = high.shift(1).rolling(20, min_periods=15).max()
+        prev_high60 = high.shift(1).rolling(60, min_periods=40).max()
         high252 = high.rolling(252, min_periods=200).max()
         sessions = np.arange(1, len(df) + 1)
 
-        ret_10d = close.pct_change(10)
+        ret_1d = close.pct_change(1)
         ret_20d = close.pct_change(20)
         ret_63d = close.pct_change(63)
         ret_126d = close.pct_change(126)
 
         vol_20d = close.pct_change().rolling(20, min_periods=15).std() * np.sqrt(252.0)
         vol_6m = close.pct_change().rolling(126, min_periods=100).std() * np.sqrt(252.0)
-        mom_score = (0.5 * ret_126d + 0.5 * ret_63d) / (vol_6m + 0.05)
-
-        prev_c = close.shift(1)
-        tr = pd.concat([(high - low), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
-        atr5 = tr.rolling(5, min_periods=5).mean()
-        atr20 = tr.rolling(20, min_periods=15).mean()
-
-        rsi5 = calc_rsi(close, 5)
-        recent_dip = (rsi5.shift(1).rolling(3, min_periods=1).min() < 35.0)
 
         if has_vol:
             vol = df["volume"].astype(float)
@@ -130,8 +113,11 @@ def load_market_and_short_term_signals(
             vol_ratio = pd.Series(1.5, index=df.index)
 
         liq_ok = (sessions >= 250) & (med_to_20_cr >= 10.0)
+        stage2 = (close > sma20) & (sma20 > sma50) & (sma50 > sma200)
+        close_pos = (close - low) / (high - low + 1e-8)
 
         # 0. Benchmark: Mom V4
+        mom_score = (0.5 * ret_126d + 0.5 * ret_63d) / (vol_6m + 0.05)
         is_mom = (
             liq_ok
             & (close > sma50)
@@ -140,57 +126,67 @@ def load_market_and_short_term_signals(
             & (ret_126d > 0.0)
         ).fillna(False)
 
-        # 1. VCP / Tight 20-Day Breakout + Volume Surge
-        close_pos = (close - low) / (high - low + 1e-8)
-        is_vcp_bo = (
+        # 1. Trend Thrust: Stage-2 Uptrend accelerating right now (1M + 3M momentum)
+        thrust_score = (0.55 * ret_20d + 0.45 * ret_63d) / (vol_20d + 0.08)
+        is_thrust = (
+            liq_ok
+            & stage2
+            & (close >= 0.90 * high252)
+            & (ret_20d > 0.05)
+            & (ret_63d > 0.10)
+            & (ret_126d > 0.15)
+        ).fillna(False)
+
+        # 2. 60-Day Breakout + Volume Surge
+        bo_score = (vol_ratio.clip(1.0, 6.0) * (ret_63d.clip(0.0, 1.5) + 0.10)) / (vol_20d + 0.08)
+        is_bo_vol = (
+            liq_ok
+            & (close > sma50)
+            & (sma50 > sma200)
+            & (close >= 0.90 * high252)
+            & (close > prev_high60)
+            & (close > open_p)
+            & (close_pos >= 0.65)
+            & (vol_ratio >= 1.5)
+        ).fillna(False)
+
+        # 3. Institutional Thrust Bar (Episodic Pivot / Quick Surge)
+        ep_score = (ret_1d.clip(0.0, 0.20) * vol_ratio.clip(1.0, 6.0)) + (0.5 * ret_63d.clip(0.0, 1.0))
+        is_ep_burst = (
             liq_ok
             & (close > sma50)
             & (sma50 > sma200)
             & (close >= 0.85 * high252)
-            & (close > prev_high20)
+            & (ret_1d >= 0.04)
+            & (ret_1d <= 0.15)
             & (close > open_p)
-            & (close_pos >= 0.65)
-            & (vol_ratio >= 1.5)
-            & (atr5.shift(1) <= 1.05 * atr20.shift(1))
+            & (close_pos >= 0.70)
+            & (vol_ratio >= 2.0)
         ).fillna(False)
-        vcp_score = (vol_ratio.clip(1.0, 5.0) * (ret_63d.clip(0.0, 1.0) + 0.10)) / (vol_20d + 0.10)
 
-        # 2. Confirmed Uptrend Pullback Bounce
-        is_pb_confirm = (
+        # 4. Top-Fast Leaders (strictly near 52W high, ranked by fast risk-adjusted strength)
+        fast_score = (0.4 * ret_20d + 0.4 * ret_63d + 0.2 * ret_126d) / (vol_6m + 0.05)
+        is_top_fast = (
             liq_ok
-            & (close > sma50)
-            & (close > sma200)
-            & (ret_63d > 0.05)
-            & recent_dip
-            & (close > high.shift(1))
-            & (close > open_p)
-            & (close_pos >= 0.60)
-        ).fillna(False)
-        pb_score = mom_score
-
-        # 3. Short-Term Relative Strength Burst (10d/20d acceleration)
-        is_rs_burst = (
-            liq_ok
-            & (close > sma20)
-            & (sma20 > sma50)
-            & (sma50 > sma200)
+            & stage2
             & (close >= 0.90 * high252)
-            & (ret_10d >= 0.04)
-            & (ret_10d <= 0.18)
-            & (vol_ratio >= 1.2)
+            & (ret_63d > 0.0)
+            & (ret_126d > 0.0)
         ).fillna(False)
-        rs_score = (0.6 * ret_10d + 0.4 * ret_20d) / (vol_20d + 0.08)
 
-        df["sma10"] = sma10
+        df["sma15"] = sma15
+        df["sma20"] = sma20
         df["sma50"] = sma50
         df["mom_score"] = mom_score
-        df["vcp_score"] = vcp_score
-        df["pb_score"] = pb_score
-        df["rs_score"] = rs_score
+        df["thrust_score"] = thrust_score
+        df["bo_score"] = bo_score
+        df["ep_score"] = ep_score
+        df["fast_score"] = fast_score
         df["is_mom"] = is_mom
-        df["is_vcp_bo"] = is_vcp_bo
-        df["is_pb_confirm"] = is_pb_confirm
-        df["is_rs_burst"] = is_rs_burst
+        df["is_thrust"] = is_thrust
+        df["is_bo_vol"] = is_bo_vol
+        df["is_ep_burst"] = is_ep_burst
+        df["is_top_fast"] = is_top_fast
 
         sub = df.loc[df["date"] >= min_date]
         if sub.empty:
@@ -202,7 +198,8 @@ def load_market_and_short_term_signals(
                 float(row.high),
                 float(row.low),
                 float(row.close),
-                float(row.sma10) if np.isfinite(row.sma10) else np.nan,
+                float(row.sma15) if np.isfinite(row.sma15) else np.nan,
+                float(row.sma20) if np.isfinite(row.sma20) else np.nan,
                 float(row.sma50) if np.isfinite(row.sma50) else np.nan,
             )
             for row in sub.itertuples(index=False)
@@ -212,9 +209,10 @@ def load_market_and_short_term_signals(
         sec = sector_map.get(sym, "Unknown")
         for key, flag_col, sc_col in [
             ("mom_v4", "is_mom", "mom_score"),
-            ("vcp_bo", "is_vcp_bo", "vcp_score"),
-            ("pb_confirm", "is_pb_confirm", "pb_score"),
-            ("rs_burst", "is_rs_burst", "rs_score"),
+            ("thrust", "is_thrust", "thrust_score"),
+            ("bo_vol", "is_bo_vol", "bo_score"),
+            ("ep_burst", "is_ep_burst", "ep_score"),
+            ("top_fast", "is_top_fast", "fast_score"),
         ]:
             part = sub.loc[sub[flag_col] & np.isfinite(sub[sc_col]), ["date", "close", sc_col]].copy()
             if not part.empty:
@@ -238,7 +236,7 @@ def load_market_and_short_term_signals(
 
 
 def run_sleeve_mtm(
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]],
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float, float]]],
     benchmark_df: pd.DataFrame,
     nifty_above_50: set[pd.Timestamp],
     start_date: pd.Timestamp,
@@ -251,12 +249,13 @@ def run_sleeve_mtm(
     max_mae_limit: float = -0.095,
     min_turnover_cr: float = 5.0,
     require_nifty_above_50: bool = True,
-    max_positions: int = 6,
+    max_positions: int = 5,
     max_per_sector: int = 2,
-    target_pct: float | None = 0.12,
+    target_pct: float | None = 0.15,
     stop_pct: float = 0.06,
-    horizon: int | None = 10,
+    horizon: int | None = 15,
     trail_mode: str | None = None,
+    breakeven_trigger_pct: float | None = None,
     slippage_one_way: float = 0.0015,
     dp_charge: float = 15.93,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -316,7 +315,7 @@ def run_sleeve_mtm(
                         "target_px": open_px * (1.0 + target_pct) if target_pct is not None else None,
                         "days_held": 0,
                         "last_close": open_px,
-                        "below_sma50_streak": 0,
+                        "below_streak": 0,
                         "exit_next_open": False,
                         "exit_next_reason": None,
                     }
@@ -332,7 +331,7 @@ def run_sleeve_mtm(
                 still_open.append(pos)
                 continue
 
-            o, h, l, c, sma10, sma50 = bar
+            o, h, l, c, sma15, sma20, sma50 = bar
             pos["days_held"] += 1
             pos["last_close"] = c
             exit_px = None
@@ -384,18 +383,31 @@ def run_sleeve_mtm(
                     }
                 )
             else:
+                # Breakeven stop lock (moves stop to entry + 0.5% after hitting trigger gain)
+                if breakeven_trigger_pct is not None and c >= pos["entry_px"] * (1.0 + breakeven_trigger_pct):
+                    pos["stop_px"] = max(pos["stop_px"], pos["entry_px"] * 1.005)
+
                 if trail_mode == "sma50_v4" and np.isfinite(sma50):
                     if c < sma50:
-                        pos["below_sma50_streak"] += 1
-                        if pos["below_sma50_streak"] >= 2 or c <= sma50 * 0.98:
+                        pos["below_streak"] += 1
+                        if pos["below_streak"] >= 2 or c <= sma50 * 0.98:
                             pos["exit_next_open"] = True
                             pos["exit_next_reason"] = "sma50_v4_exit"
                     else:
-                        pos["below_sma50_streak"] = 0
-                elif trail_mode == "sma10" and pos["days_held"] >= 3 and np.isfinite(sma10):
-                    if c < sma10:
+                        pos["below_streak"] = 0
+                elif trail_mode == "sma15" and pos["days_held"] >= 3 and np.isfinite(sma15):
+                    if c < sma15:
                         pos["exit_next_open"] = True
-                        pos["exit_next_reason"] = "sma10_exit"
+                        pos["exit_next_reason"] = "sma15_exit"
+                elif trail_mode == "sma20_2d" and pos["days_held"] >= 3 and np.isfinite(sma20):
+                    if c < sma20:
+                        pos["below_streak"] += 1
+                        if pos["below_streak"] >= 2 or c <= sma20 * 0.98:
+                            pos["exit_next_open"] = True
+                            pos["exit_next_reason"] = "sma20_exit"
+                    else:
+                        pos["below_streak"] = 0
+
                 still_open.append(pos)
 
         open_positions = still_open
@@ -536,7 +548,7 @@ def combine_sleeves(
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 4A: Short-Term Swing (5-12 Days) Strategy Backtest.")
+    parser = argparse.ArgumentParser(description="Step 4A: High-CAGR Upward-Trend Quick-Gain Backtest.")
     parser.add_argument("--capital", type=float, default=500_000.0)
     parser.add_argument("--slippage-bps", type=float, default=15.0)
     parser.add_argument("--liquid-yield", type=float, default=0.06)
@@ -568,8 +580,8 @@ def main() -> None:
     )
     symbols = sorted(signals_df["symbol"].unique())
 
-    print(f"1/2 Loading OHLCV & computing 5-12d swing signals for {len(symbols)} stocks...", flush=True)
-    ohlc_map, sig_map = load_market_and_short_term_signals(symbols, sector_map, min_sig_date)
+    print(f"1/2 Loading OHLCV & computing upward-trend quick-gain signals for {len(symbols)} stocks...", flush=True)
+    ohlc_map, sig_map = load_market_and_quick_trend_signals(symbols, sector_map, min_sig_date)
 
     print("2/2 Running exact MTM backtests across Holdout, 2026 YTD, and Full 7Y OOS...", flush=True)
 
@@ -581,46 +593,52 @@ def main() -> None:
                 max_mae_limit=max_mae, min_turnover_cr=min_to_ml,
                 require_nifty_above_50=False, max_positions=6,
                 target_pct=0.20, stop_pct=0.08, horizon=22, trail_mode=None,
+                breakeven_trigger_pct=None,
             ),
         },
         {
-            "name": "ST-1: VCP 20d Breakout (+12%/-6%, 10d Exit)",
+            "name": "QG-1: Trend Thrust (5 Slots, +15%/-6%, 15d)",
             "kwargs": dict(
-                mode="vcp_bo", cand_by_date=sig_map["vcp_bo"],
-                require_nifty_above_50=True, max_positions=6,
-                target_pct=0.12, stop_pct=0.06, horizon=10, trail_mode=None,
+                mode="thrust", cand_by_date=sig_map["thrust"],
+                require_nifty_above_50=True, max_positions=5,
+                target_pct=0.15, stop_pct=0.06, horizon=15, trail_mode=None,
+                breakeven_trigger_pct=0.08,
             ),
         },
         {
-            "name": "ST-2: VCP 20d Breakout (10 DMA Trail, Max 12d)",
+            "name": "QG-2: 60d High Breakout + Vol (5 Slots, +18%/-7%, 15d)",
             "kwargs": dict(
-                mode="vcp_bo", cand_by_date=sig_map["vcp_bo"],
-                require_nifty_above_50=True, max_positions=6,
-                target_pct=None, stop_pct=0.06, horizon=12, trail_mode="sma10",
+                mode="bo_vol", cand_by_date=sig_map["bo_vol"],
+                require_nifty_above_50=True, max_positions=5,
+                target_pct=0.18, stop_pct=0.07, horizon=15, trail_mode=None,
+                breakeven_trigger_pct=0.08,
             ),
         },
         {
-            "name": "ST-3: Confirmed Pullback Bounce (+10%/-5%, 8d Exit)",
+            "name": "QG-3: Fast 15 DMA Trend Rider (5 Slots, BE @ +8%)",
             "kwargs": dict(
-                mode="pb_confirm", cand_by_date=sig_map["pb_confirm"],
-                require_nifty_above_50=True, max_positions=6,
-                target_pct=0.10, stop_pct=0.05, horizon=8, trail_mode=None,
+                mode="thrust", cand_by_date=sig_map["thrust"],
+                require_nifty_above_50=True, max_positions=5,
+                target_pct=None, stop_pct=0.07, horizon=None, trail_mode="sma15",
+                breakeven_trigger_pct=0.08,
             ),
         },
         {
-            "name": "ST-4: Short-Term RS Burst (+15%/-6%, 10d Exit)",
+            "name": "QG-4: Institutional Thrust Bar (5 Slots, +20%/-7%, 15d)",
             "kwargs": dict(
-                mode="rs_burst", cand_by_date=sig_map["rs_burst"],
-                require_nifty_above_50=True, max_positions=6,
-                target_pct=0.15, stop_pct=0.06, horizon=10, trail_mode=None,
+                mode="ep_burst", cand_by_date=sig_map["ep_burst"],
+                require_nifty_above_50=True, max_positions=5,
+                target_pct=0.20, stop_pct=0.07, horizon=15, trail_mode=None,
+                breakeven_trigger_pct=0.08,
             ),
         },
         {
-            "name": "ST-5: Short-Term RS Burst (10 DMA Trail, Max 12d)",
+            "name": "QG-5: Top-5 Fast Leaders (+20% Quick Lock, 20 DMA Trail)",
             "kwargs": dict(
-                mode="rs_burst", cand_by_date=sig_map["rs_burst"],
-                require_nifty_above_50=True, max_positions=6,
-                target_pct=None, stop_pct=0.06, horizon=12, trail_mode="sma10",
+                mode="top_fast", cand_by_date=sig_map["top_fast"],
+                require_nifty_above_50=True, max_positions=5,
+                target_pct=0.20, stop_pct=0.07, horizon=None, trail_mode="sma20_2d",
+                breakeven_trigger_pct=None,
             ),
         },
     ]
@@ -651,6 +669,7 @@ def main() -> None:
             stop_pct=0.08,
             horizon=None,
             trail_mode="sma50_v4",
+            breakeven_trigger_pct=None,
             slippage_one_way=slip,
         )
         m_mom = summarize(eq_mom, tr_mom, half_cap)
@@ -713,12 +732,14 @@ def main() -> None:
         return out
 
     lines = [
-        "# Step 4A: Short-Term Swing (5–12 Days) Backtest",
-        f"- **Runtime:** {time.time() - t0:.1f}s | **Universe:** Nifty 500 (`>= 250d` listed, `TO >= ₹10 Cr`, `Nifty > 50 DMA` gate) | **Slippage:** {args.slippage_bps:.0f} bps/side + full Indian delivery charges",
-        "- **Short-Term Strategies Tested (Zero ML Overfitting — 100% Rule-Based OOS across 7 Years):**",
-        "  - **ST-1 / ST-2 (`VCP 20d Breakout`):** Tight volatility contraction (`ATR5 <= 1.05x ATR20`) + breakout above 20d high on `>= 1.5x` volume; exits at `+12%/-6%/10d` or `10 DMA trail / max 12d`.",
-        "  - **ST-3 (`Confirmed Pullback Bounce`):** Uptrend stock (`>50 & >200 DMA`) with `RSI(5) < 35` dip in last 3d that reclaims prior day's high; exits at `+10%/-5%/8d`.",
-        "  - **ST-4 / ST-5 (`Short-Term RS Burst`):** Top-ranked 10d/20d risk-adjusted strength (`+4%` to `+18%` in 10d, `>= 1.2x` volume, near 52W high); exits at `+15%/-6%/10d` or `10 DMA trail / max 12d`.",
+        "# Step 4A: High-CAGR Upward-Trend Quick-Gain Backtest",
+        f"- **Runtime:** {time.time() - t0:.1f}s | **Universe:** Nifty 500 (`>= 250d` listed, `TO >= ₹10 Cr`, `Nifty > 50 DMA` gate) | **Slippage:** {args.slippage_bps:.0f} bps/side + full delivery costs",
+        "- **Concentrated 5-Slot Upward-Trend Quick-Gain Strategies (100% Rule-Based OOS across 7 Years):**",
+        "  - **QG-1 (`Trend Thrust`):** Stage-2 uptrend (`C > 20 > 50 > 200 DMA`, `>= 90%` 52W high, `1M > 5%`, `3M > 10%`, `6M > 15%`), `+15%` target / `-6%` stop / `15d` exit + breakeven lock at `+8%`.",
+        "  - **QG-2 (`60d High Breakout + Vol`):** Breaks 60-day high on `>= 1.5x` volume with strong close, `+18%` target / `-7%` stop / `15d` exit + breakeven lock at `+8%`.",
+        "  - **QG-3 (`Fast 15 DMA Trend Rider`):** Same top-5 accelerating uptrends, rides fast surges with a `15 DMA` close trail + breakeven lock at `+8%` (no target cap).",
+        "  - **QG-4 (`Institutional Thrust Bar`):** Single-day `+4%` to `+15%` thrust on `>= 2.0x` volume in Stage-2 uptrend, `+20%` target / `-7%` stop / `15d` exit + breakeven lock at `+8%`.",
+        "  - **QG-5 (`Top-5 Fast Leaders`):** Top 5 fastest leaders near 52W high, books quick `+20%` target or exits on 2-day/`-2%` break of `20 DMA`.",
         "",
         f"## 1A. Holdout — Standalone Sleeves ({holdout_start.date()} to {max_sig_date.date()})",
         *tbl_solo(solo_results["Holdout"], show_h2=True),
@@ -733,7 +754,7 @@ def main() -> None:
         *tbl_dual(dual_results["2026 YTD"]),
         "",
         f"## 3A. Full 7-Year OOS — Standalone Sleeves ({min_sig_date.date()} to {max_sig_date.date()})",
-        "_100% Out-of-Sample for `Mom V4` and `ST-1` through `ST-5` (`ML 22d` is in-sample prior to 2025-04-27)._",
+        "_100% Out-of-Sample for `Mom V4` and `QG-1` through `QG-5` (`ML 22d` is in-sample prior to 2025-04-27)._",
         *tbl_solo(solo_results["Full 7Y OOS"], show_h2=False),
         "",
         f"## 3B. Full 7-Year OOS — Combined 50/50 Dual-Sleeve ({min_sig_date.date()} to {max_sig_date.date()})",
