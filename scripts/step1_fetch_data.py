@@ -120,9 +120,11 @@ def update_stocks(full_refresh: bool = False) -> None:
         to_incremental = [s for s in symbols if (STOCKS_DIR / f"{s}.parquet").exists()]
 
     # 1. Full download for missing symbols (or all symbols on --full-refresh)
-    if to_full_fetch:
-        print(f"Downloading max history for {len(to_full_fetch)} symbol(s)...")
-        full_df = fetch_all_stocks(to_full_fetch, start=None)
+    if full_refresh:
+    raise RuntimeError("No stock data downloaded during full fetch.")
+print(
+    f"Warning: skipped {len(missing_symbols)} symbol(s) with no Yahoo data during incremental run.",
+    flush=True,)
         if full_df.empty:
             raise RuntimeError("No stock data downloaded during full fetch.")
 
