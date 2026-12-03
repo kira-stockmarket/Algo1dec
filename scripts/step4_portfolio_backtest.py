@@ -11,8 +11,13 @@ try:
     HAS_LGB = True
 except ImportError:
     HAS_LGB = False
-
-from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+    try:
+        from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+    except ImportError as exc:
+        raise ImportError(
+            "Missing ML dependency: install either 'lightgbm' or 'scikit-learn' "
+            "(e.g. `pip install lightgbm scikit-learn`) in your workflow."
+        ) from exc
 
 SIGNALS_PARQUET = Path("data/signals/daily_signals.parquet")
 RAW_STOCKS_DIR = Path("data/raw/stocks")
