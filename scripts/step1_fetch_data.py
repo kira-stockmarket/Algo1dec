@@ -1,256 +1,259 @@
 import argparse
 import time
-from datetime import timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
-# Paths & Config
-UNIVERSE_CSV = Path("ind_nifty100list 2.csv")
-RAW_DIR = Path("data/raw")
-STOCKS_DIR = RAW_DIR / "stocks"
-BENCHMARK_PARQUET = RAW_DIR / "nifty_benchmark.parquet"
+ROOT_DIR = Path(".")
+RAW_STOCKS_DIR = Path("data/raw/stocks")
+BENCHMARK_PARQUET = Path("data/raw/nifty_benchmark.parquet")
+DEFAULT_UNIVERSE_CSV = Path("ind_nifty100list 2.csv")
 
-BENCHMARK_TICKER = "^NSEI"  # Nifty 50 benchmark (use "^CNX100" for Nifty 100 index)
-OVERLAP_DAYS = 5
-BATCH_SIZE = 25
-ADJUSTMENT_TOLERANCE = 0.005  # 0.5% diff on overlap triggers single-stock full refresh
+BATCH_SIZE = 50
+BENCHMARK_TICKER = "^NSEI"
 
 
-def load_symbols(csv_path: Path) -> list[str]:
+def find_universe_csv() -> Path:
+    if DEFAULT_UNIVERSE_CSV.exists():
+        return DEFAULT_UNIVERSE_CSV
+    for folder in [ROOT_DIR, Path("data"), Path("data/raw")]:
+        if not folder.exists():
+            continue
+        matches = sorted(folder.glob("ind_nifty*.csv"))
+        if matches:
+            return matches[0]
+    raise FileNotFoundError(f"Universe CSV not found (expected {DEFAULT_UNIVERSE_CSV}).")
+
+
+def load_symbols() -> list[str]:
+    csv_path = find_universe_csv()
     df = pd.read_csv(csv_path)
-    symbols = df["Symbol"].dropna().astype(str).str.strip().unique().tolist()
-    return sorted(symbols)
+    cols_lower = {c.strip().lower(): c for c in df.columns}
+    sym_col = cols_lower.get("symbol") or cols_lower.get("ticker")
+    if sym_col is None:
+        raise ValueError(f"No 'Symbol' column found in {csv_path}. Columns: {list(df.columns)}")
+
+    symbols = (
+        df[sym_col]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .loc[lambda s: (s != "") & (~s.str.startswith("DUMMY"))]
+        .drop_duplicates()
+        .tolist()
+    )
+    print(f"Loaded {len(symbols)} symbols from {csv_path.name}", flush=True)
+    return symbols
 
 
-def fetch_batch_ohlcv(tickers: list[str], start: str | None = None) -> pd.DataFrame:
-    """Download daily OHLCV for a batch of tickers and return a tidy long DataFrame."""
-    dl_kwargs = {
-        "tickers": tickers,
-        "interval": "1d",
-        "auto_adjust": True,
-        "progress": False,
-        "threads": True,
-        "group_by": "ticker",
-        "multi_level_index": True,
-    }
-    if start is not None:
-        dl_kwargs["start"] = start
-    else:
-        dl_kwargs["period"] = "max"
-
-    raw = yf.download(**dl_kwargs)
-    if raw is None or raw.empty:
+def clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
         return pd.DataFrame()
 
-    frames = []
-    available_tickers = raw.columns.get_level_values(0).unique()
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = out.columns.get_level_values(0)
 
-    for ticker in available_tickers:
-        sub = raw[ticker].copy()
-        if sub.empty or "Close" not in sub.columns:
-            continue
+    if "Date" not in out.columns and "date" not in out.columns:
+        out = out.reset_index()
 
-        sub = sub.dropna(subset=["Close"])
-        if sub.empty:
-            continue
+    rename_map = {}
+    for col in out.columns:
+        cl = str(col).strip().lower()
+        if cl in ("date", "datetime", "index"):
+            rename_map[col] = "date"
+        elif cl == "open":
+            rename_map[col] = "open"
+        elif cl == "high":
+            rename_map[col] = "high"
+        elif cl == "low":
+            rename_map[col] = "low"
+        elif cl == "close":
+            rename_map[col] = "close"
+        elif cl == "volume":
+            rename_map[col] = "volume"
 
-        sub = sub.reset_index()
-        date_col = "Date" if "Date" in sub.columns else sub.columns[0]
-        sub = sub.rename(
-            columns={
-                date_col: "date",
-                "Open": "open",
-                "High": "high",
-                "Low": "low",
-                "Close": "close",
-                "Volume": "volume",
-            }
-        )
-        sub["date"] = pd.to_datetime(sub["date"]).dt.tz_localize(None).dt.normalize()
-        sub["symbol"] = ticker.removesuffix(".NS")
-        frames.append(sub[["date", "symbol", "open", "high", "low", "close", "volume"]])
-
-    if not frames:
+    out = out.rename(columns=rename_map)
+    req = ["date", "open", "high", "low", "close"]
+    if any(c not in out.columns for c in req):
         return pd.DataFrame()
 
-    out = pd.concat(frames, ignore_index=True)
-    for col in ["open", "high", "low", "close"]:
-        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
-    out["volume"] = pd.to_numeric(out["volume"], errors="coerce").fillna(0).astype("int64")
+    keep = req + (["volume"] if "volume" in out.columns else [])
+    out = out[keep].copy()
+    if "volume" not in out.columns:
+        out["volume"] = 0.0
+
+    out["date"] = pd.to_datetime(out["date"], errors="coerce")
+    if getattr(out["date"].dt, "tz", None) is not None:
+        out["date"] = out["date"].dt.tz_localize(None)
+    out["date"] = out["date"].dt.normalize().astype("datetime64[ns]")
+
+    for c in ["open", "high", "low", "close", "volume"]:
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+
+    out = out.dropna(subset=["date", "open", "high", "low", "close"])
+    out = out.loc[(out["open"] > 0) & (out["close"] > 0)]
+    out["volume"] = out["volume"].fillna(0.0)
+    out = out.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
     return out
 
 
-def fetch_all_stocks(symbols: list[str], start: str | None = None) -> pd.DataFrame:
-    yf_tickers = [f"{s}.NS" for s in symbols]
-    chunks = []
+def download_batch(
+    symbols: list[str],
+    period: str | None = None,
+    start: str | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Downloads a batch of NSE symbols via yfinance and returns {symbol: cleaned_df}."""
+    if not symbols:
+        return {}
 
-    for i in range(0, len(yf_tickers), BATCH_SIZE):
-        batch = yf_tickers[i : i + BATCH_SIZE]
-        df_batch = fetch_batch_ohlcv(batch, start=start)
-        if not df_batch.empty:
-            chunks.append(df_batch)
-        if i + BATCH_SIZE < len(yf_tickers):
-            time.sleep(1.0)
-
-    if not chunks:
-        return pd.DataFrame(columns=["date", "symbol", "open", "high", "low", "close", "volume"])
-    return pd.concat(chunks, ignore_index=True)
-
-
-def save_stock_parquet(symbol: str, df: pd.DataFrame) -> None:
-    clean = (
-        df.drop_duplicates(subset=["date"], keep="last")
-        .sort_values("date")
-        .reset_index(drop=True)
+    tickers = [f"{s}.NS" for s in symbols]
+    kwargs = dict(
+        tickers=tickers if len(tickers) > 1 else tickers[0],
+        interval="1d",
+        auto_adjust=True,
+        threads=True,
+        progress=False,
     )
-    clean.to_parquet(STOCKS_DIR / f"{symbol}.parquet", index=False, compression="snappy")
+    if period is not None:
+        kwargs["period"] = period
+    elif start is not None:
+        kwargs["start"] = start
+
+    if len(tickers) > 1:
+        kwargs["group_by"] = "ticker"
+
+    try:
+        raw = yf.download(**kwargs)
+    except Exception as exc:
+        print(f"Warning: batch download error ({len(symbols)} symbols): {exc}", flush=True)
+        return {}
+
+    if raw is None or raw.empty:
+        return {}
+
+    results: dict[str, pd.DataFrame] = {}
+    if len(symbols) == 1:
+        sym = symbols[0]
+        cleaned = clean_ohlcv(raw)
+        if not cleaned.empty:
+            results[sym] = cleaned
+        return results
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        lvl0 = set(raw.columns.get_level_values(0))
+        lvl1 = set(raw.columns.get_level_values(1))
+        for sym, tk in zip(symbols, tickers):
+            sub = None
+            if tk in lvl0:
+                sub = raw[tk]
+            elif tk in lvl1:
+                sub = raw.xs(tk, axis=1, level=1)
+            if sub is not None:
+                cleaned = clean_ohlcv(sub)
+                if not cleaned.empty:
+                    results[sym] = cleaned
+    return results
+
+
+def save_or_merge_parquet(path: Path, new_df: pd.DataFrame, full_refresh: bool) -> bool:
+    if new_df is None or new_df.empty:
+        return False
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not full_refresh and path.exists():
+        try:
+            old_df = clean_ohlcv(pd.read_parquet(path))
+            merged = pd.concat([old_df, new_df], ignore_index=True)
+            merged = merged.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+        except Exception:
+            merged = new_df
+    else:
+        merged = new_df
+
+    merged.to_parquet(path, index=False)
+    return True
 
 
 def update_stocks(full_refresh: bool = False) -> None:
-    symbols = load_symbols(UNIVERSE_CSV)
-    print(f"Loaded {len(symbols)} symbols from {UNIVERSE_CSV}")
+    RAW_STOCKS_DIR.mkdir(parents=True, exist_ok=True)
+    symbols = load_symbols()
 
     if full_refresh:
-        to_full_fetch = symbols
-        to_incremental = []
+        to_full = symbols
+        to_inc: list[str] = []
     else:
-        to_full_fetch = [s for s in symbols if not (STOCKS_DIR / f"{s}.parquet").exists()]
-        to_incremental = [s for s in symbols if (STOCKS_DIR / f"{s}.parquet").exists()]
+        to_full = [s for s in symbols if not (RAW_STOCKS_DIR / f"{s}.parquet").exists()]
+        to_inc = [s for s in symbols if (RAW_STOCKS_DIR / f"{s}.parquet").exists()]
 
-    # 1. Full download for missing symbols (or all symbols on --full-refresh)
-    if full_refresh:
-    raise RuntimeError("No stock data downloaded during full fetch.")
-print(
-    f"Warning: skipped {len(missing_symbols)} symbol(s) with no Yahoo data during incremental run.",
-    flush=True,)
-        if full_df.empty:
-            raise RuntimeError("No stock data downloaded during full fetch.")
+    saved_full = 0
+    if to_full:
+        print(f"Downloading max history for {len(to_full)} symbol(s)...", flush=True)
+        for i in range(0, len(to_full), BATCH_SIZE):
+            batch = to_full[i : i + BATCH_SIZE]
+            data_map = download_batch(batch, period="max")
+            for sym, df in data_map.items():
+                if save_or_merge_parquet(RAW_STOCKS_DIR / f"{sym}.parquet", df, full_refresh=True):
+                    saved_full += 1
 
-        saved_count = 0
-        for symbol, group in full_df.groupby("symbol"):
-            save_stock_parquet(symbol, group)
-            saved_count += 1
-        print(
-            f"Saved {saved_count} stock files to {STOCKS_DIR}/ "
-            f"({len(full_df):,} total rows, {full_df['date'].min().date()} to {full_df['date'].max().date()})"
-        )
+        if saved_full == 0:
+            if full_refresh:
+                raise RuntimeError("No stock data downloaded during full fetch.")
+            print(
+                f"Warning: skipped {len(to_full)} missing/delisted symbol(s) with no Yahoo data during incremental run.",
+                flush=True,
+            )
 
-    # 2. Incremental update for existing stock files
-    if not to_incremental:
-        return
+    saved_inc = 0
+    if to_inc:
+        print(f"Updating recent history (last 15d) for {len(to_inc)} existing symbol(s)...", flush=True)
+        for i in range(0, len(to_inc), BATCH_SIZE):
+            batch = to_inc[i : i + BATCH_SIZE]
+            data_map = download_batch(batch, period="15d")
+            for sym, df in data_map.items():
+                if save_or_merge_parquet(RAW_STOCKS_DIR / f"{sym}.parquet", df, full_refresh=False):
+                    saved_inc += 1
 
-    existing_data: dict[str, pd.DataFrame] = {}
-    last_dates = []
-    for symbol in to_incremental:
-        df_ex = pd.read_parquet(STOCKS_DIR / f"{symbol}.parquet")
-        df_ex["date"] = pd.to_datetime(df_ex["date"]).dt.normalize()
-        existing_data[symbol] = df_ex
-        if not df_ex.empty:
-            last_dates.append(df_ex["date"].max())
+        if saved_inc == 0:
+            raise RuntimeError("No stock data downloaded during incremental update.")
 
-    if not last_dates:
-        return
-
-    min_last_date = min(last_dates)
-    fetch_start = (min_last_date - timedelta(days=OVERLAP_DAYS)).strftime("%Y-%m-%d")
-    print(f"Incremental update for {len(to_incremental)} symbol(s) from {fetch_start}...")
-
-    recent_df = fetch_all_stocks(to_incremental, start=fetch_start)
-    if recent_df.empty:
-        print("No new stock rows returned.")
-        return
-
-    recent_by_symbol = {sym: grp for sym, grp in recent_df.groupby("symbol")}
-    adjusted_symbols = []
-    updated_count = 0
-
-    for symbol in to_incremental:
-        if symbol not in recent_by_symbol:
-            continue
-
-        df_old = existing_data[symbol]
-        df_new = recent_by_symbol[symbol]
-
-        # Check overlap dates for splits/bonuses/dividends
-        overlap = df_old.merge(df_new[["date", "close"]], on="date", suffixes=("_old", "_new"))
-        if not overlap.empty:
-            pct_diff = (overlap["close_new"] - overlap["close_old"]).abs() / overlap["close_old"].replace(0, pd.NA)
-            if (pct_diff > ADJUSTMENT_TOLERANCE).any():
-                adjusted_symbols.append(symbol)
-                continue
-
-        # Only rewrite file if there are new dates
-        if df_new["date"].max() > df_old["date"].max():
-            combined = pd.concat([df_old, df_new], ignore_index=True)
-            save_stock_parquet(symbol, combined)
-            updated_count += 1
-
-    # Re-fetch max history only for stocks affected by corporate actions
-    if adjusted_symbols:
-        print(f"Corporate action detected; refreshing max history for: {adjusted_symbols}")
-        refreshed_df = fetch_all_stocks(adjusted_symbols, start=None)
-        for symbol, group in refreshed_df.groupby("symbol"):
-            save_stock_parquet(symbol, group)
-            updated_count += 1
-
-    print(f"Incremental update complete: {updated_count} stock file(s) updated.")
+    print(f"Stocks updated: {saved_full} full, {saved_inc} incremental.", flush=True)
 
 
 def update_benchmark(full_refresh: bool = False) -> None:
-    if full_refresh or not BENCHMARK_PARQUET.exists():
-        print(f"Running full benchmark ({BENCHMARK_TICKER}) download (period='max')...")
-        df = fetch_batch_ohlcv([BENCHMARK_TICKER], start=None)
-        if df.empty:
-            raise RuntimeError(f"No benchmark data downloaded for {BENCHMARK_TICKER}.")
-        df = (
-            df.drop(columns=["symbol"])
-            .drop_duplicates(subset=["date"], keep="last")
-            .sort_values("date")
-            .reset_index(drop=True)
-        )
-        df.to_parquet(BENCHMARK_PARQUET, index=False, compression="snappy")
-        print(
-            f"Saved {len(df):,} rows to {BENCHMARK_PARQUET} "
-            f"({df['date'].min().date()} to {df['date'].max().date()})"
-        )
-        return
+    BENCHMARK_PARQUET.parent.mkdir(parents=True, exist_ok=True)
+    do_full = full_refresh or not BENCHMARK_PARQUET.exists()
+    period = "max" if do_full else "1mo"
 
-    existing = pd.read_parquet(BENCHMARK_PARQUET)
-    existing["date"] = pd.to_datetime(existing["date"]).dt.normalize()
-    last_date = existing["date"].max()
-    fetch_start = (last_date - timedelta(days=OVERLAP_DAYS)).strftime("%Y-%m-%d")
+    print(f"Fetching Nifty 50 benchmark ({BENCHMARK_TICKER}, period={period})...", flush=True)
+    raw = yf.download(BENCHMARK_TICKER, period=period, interval="1d", auto_adjust=True, progress=False)
+    cleaned = clean_ohlcv(raw)
+    if cleaned.empty:
+        raise RuntimeError(f"Failed to download benchmark data for {BENCHMARK_TICKER}.")
 
-    print(f"Incremental benchmark ({BENCHMARK_TICKER}) update from {fetch_start}...")
-    recent = fetch_batch_ohlcv([BENCHMARK_TICKER], start=fetch_start)
-    if recent.empty:
-        print("No new benchmark rows returned.")
-        return
-
-    recent = recent.drop(columns=["symbol"])
-    if recent["date"].max() <= last_date:
-        print("Benchmark already up to date.")
-        return
-
-    combined = (
-        pd.concat([existing, recent], ignore_index=True)
-        .drop_duplicates(subset=["date"], keep="last")
-        .sort_values("date")
-        .reset_index(drop=True)
+    save_or_merge_parquet(BENCHMARK_PARQUET, cleaned, full_refresh=do_full)
+    print(
+        f"Benchmark saved: {len(cleaned)} new rows | latest date: {cleaned['date'].max().date()}",
+        flush=True,
     )
-    combined.to_parquet(BENCHMARK_PARQUET, index=False, compression="snappy")
-    print(f"Updated {BENCHMARK_PARQUET}: {len(combined):,} rows (latest: {combined['date'].max().date()})")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fetch Nifty 100 and benchmark OHLCV incrementally.")
-    parser.add_argument("--full-refresh", action="store_true", help="Re-download max history from scratch.")
+    t0 = time.time()
+    parser = argparse.ArgumentParser(description="Step 1: Fetch NSE stock OHLCV and Nifty 50 benchmark.")
+    parser.add_argument(
+        "--full-refresh",
+        action="store_true",
+        help="Re-download full max history for all symbols instead of incremental 15-day update.",
+    )
     args = parser.parse_args()
 
-    STOCKS_DIR.mkdir(parents=True, exist_ok=True)
     update_stocks(full_refresh=args.full_refresh)
     update_benchmark(full_refresh=args.full_refresh)
+    print(f"Step 1 completed in {time.time() - t0:.1f}s.", flush=True)
 
 
 if __name__ == "__main__":
