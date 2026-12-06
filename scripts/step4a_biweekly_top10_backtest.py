@@ -45,10 +45,12 @@ def load_market_and_scores(
     pd.DataFrame,
 ]:
     """
-    Loads OHLCV once for all symbols and computes a 2-week upside momentum score.
-    Returns:
-      - ohlc_map[sym][dt] = (open, high, low, close)
-      - mom_df with columns [date, symbol, sector, close, med_to_20_cr, mom2w_score]
+    Upgraded scoring method for Step 4A:
+      1. Skip-5d intermediate momentum (avoids buying overextended 1-week spikes)
+      2. Downside-vol (Sortino) risk adjustment (doesn't penalise upside breakouts)
+      3. Trend smoothness (% of green days in last 63 sessions)
+      4. Up/Down volume accumulation ratio (buying pressure vs selling pressure)
+      5. Overextension cap (skips >18% 5-day parabolic blow-offs)
     """
     ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float]]] = {}
     mom_chunks: list[pd.DataFrame] = []
@@ -71,45 +73,64 @@ def load_market_and_scores(
 
         df = df[list(rename_map.keys())].rename(columns=rename_map)
         df = normalize_dates(df).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-        if len(df) < 130:
+        if len(df) < 160:
             continue
 
         open_s = df["open"].astype(float)
         high_s = df["high"].astype(float)
         low_s = df["low"].astype(float)
         close_s = df["close"].astype(float)
+        daily_ret = close_s.pct_change()
 
         sma20 = close_s.rolling(20, min_periods=20).mean()
         sma50 = close_s.rolling(50, min_periods=50).mean()
         sma200 = close_s.rolling(200, min_periods=150).mean()
         high252 = high_s.rolling(252, min_periods=150).max()
 
-        ret_10d = close_s.pct_change(10)
-        ret_21d = close_s.pct_change(21)
-        ret_63d = close_s.pct_change(63)
-        vol_21d = close_s.pct_change().rolling(21, min_periods=15).std() * np.sqrt(252.0)
+        # 1. Skip-5d momentum (avoids buying 1-week overbought spikes)
+        close_5d_ago = close_s.shift(5)
+        ret_5d = close_s.pct_change(5)
+        ret_21d_ex5 = (close_5d_ago / close_s.shift(26)) - 1.0
+        ret_63d_ex5 = (close_5d_ago / close_s.shift(68)) - 1.0
+        ret_126d_ex5 = (close_5d_ago / close_s.shift(131)) - 1.0
 
-        # Short-term risk-adjusted breakout score tuned for a 2-week (10-session) upside window
-        near_high = close_s / high252.replace(0, np.nan)
-        mom2w_score = (0.35 * ret_10d + 0.35 * ret_21d + 0.30 * ret_63d) / (vol_21d + 0.10)
-        mom2w_score = mom2w_score * np.where(near_high >= 0.85, 1.15, 1.0)
+        # 2. Downside semi-volatility (only penalises red days)
+        neg_ret = daily_ret.clip(upper=0.0)
+        down_vol_63d = np.sqrt((neg_ret ** 2).rolling(63, min_periods=40).mean()) * np.sqrt(252.0)
 
+        # 3. Trend smoothness (% of up-days over last 63 sessions)
+        up_day_frac = (daily_ret > 0.0).rolling(63, min_periods=40).mean()
+
+        # 4. Volume accumulation (up-day volume vs down-day volume over 20 sessions)
         if has_vol:
             vol_s = df["volume"].astype(float)
             med_to_20_cr = (close_s * vol_s).rolling(20, min_periods=10).median() / 1e7
+            up_vol = vol_s.where(daily_ret > 0.0, 0.0).rolling(20, min_periods=10).sum()
+            dn_vol = vol_s.where(daily_ret < 0.0, 0.0).rolling(20, min_periods=10).sum()
+            vol_accum = np.log1p((up_vol + 1.0) / (dn_vol + 1.0)).clip(0.0, 2.0)
         else:
             med_to_20_cr = pd.Series(min_turnover_cr, index=df.index)
+            vol_accum = pd.Series(0.69, index=df.index)
+
+        # 5. Composite Sortino-Momentum Score
+        raw_mom = 0.25 * ret_21d_ex5 + 0.40 * ret_63d_ex5 + 0.35 * ret_126d_ex5
+        sortino_mom = raw_mom / (down_vol_63d + 0.08)
+        overext_penalty = np.where(ret_5d > 0.12, 0.75, 1.0)
+        near_high = close_s / high252.replace(0, np.nan)
+
+        mom2w_score = sortino_mom * (0.5 + up_day_frac) * (0.75 + 0.25 * vol_accum) * overext_penalty
 
         df["med_to_20_cr"] = med_to_20_cr
         df["mom2w_score"] = mom2w_score
         df["eligible_mom"] = (
             (med_to_20_cr >= min_turnover_cr)
-            & (close_s > sma20)
             & (close_s > sma50)
             & (close_s > sma200)
-            & (near_high >= 0.80)
-            & (ret_21d > 0.0)
-            & (ret_63d > 0.0)
+            & (close_s >= sma20 * 0.97)  # Allows healthy 0-3% pullback to 20 DMA
+            & (near_high >= 0.82)
+            & (ret_63d_ex5 > 0.0)
+            & (ret_126d_ex5 > 0.0)
+            & (ret_5d < 0.18)  # Skip parabolic blow-off candles
         ).fillna(False)
 
         valid_mask = np.isfinite(open_s) & (open_s > 0) & np.isfinite(close_s) & (close_s > 0)
@@ -172,7 +193,7 @@ def build_daily_rankings(
             for dt, grp in ml.groupby("date")
         }
 
-    # Hybrid mode: blend ML ev_score percentile with 2-week breakout momentum percentile
+    # Hybrid mode: blend ML ev_score percentile with Sortino-Momentum percentile
     merged = pd.merge(
         mom_df[["date", "symbol", "sector", "close", "mom2w_score"]],
         ml[["date", "symbol", "ev_score", "p_hit"]],
@@ -184,7 +205,7 @@ def build_daily_rankings(
 
     merged["ml_rank"] = merged.groupby("date")["ev_score"].rank(pct=True)
     merged["mom_rank"] = merged.groupby("date")["mom2w_score"].rank(pct=True)
-    merged["upside_score"] = 0.55 * merged["ml_rank"] + 0.45 * merged["mom_rank"]
+    merged["upside_score"] = 0.50 * merged["ml_rank"] + 0.50 * merged["mom_rank"]
 
     return {
         pd.Timestamp(dt): grp.sort_values("upside_score", ascending=False)[
@@ -198,25 +219,46 @@ def select_top_n(
     candidates: pd.DataFrame | None,
     top_n: int,
     max_per_sector: int,
+    current_symbols: set[str] | None = None,
+    hold_rank_buffer: int = 20,
 ) -> list[dict]:
+    """
+    Hysteresis selection: keeps currently held stocks if they remain inside Top `hold_rank_buffer`
+    (cuts bi-weekly churn & STT), and fills open slots from the highest-scoring new candidates.
+    """
     if candidates is None or candidates.empty:
         return []
+
+    current_symbols = current_symbols or set()
     picked: list[dict] = []
     sector_counts: dict[str, int] = {}
-    for row in candidates.itertuples(index=False):
+
+    # 1. Retain existing holdings still within Top `hold_rank_buffer`
+    for row in candidates.head(hold_rank_buffer).itertuples(index=False):
         if len(picked) >= top_n:
             break
+        if row.symbol not in current_symbols:
+            continue
         sec = getattr(row, "sector", "Unknown")
         if sector_counts.get(sec, 0) >= max_per_sector:
             continue
-        picked.append(
-            {
-                "symbol": row.symbol,
-                "sector": sec,
-                "upside_score": float(row.upside_score),
-            }
-        )
+        picked.append({"symbol": row.symbol, "sector": sec, "upside_score": float(row.upside_score)})
         sector_counts[sec] = sector_counts.get(sec, 0) + 1
+
+    # 2. Fill remaining slots with top-ranked new stocks
+    picked_syms = {p["symbol"] for p in picked}
+    for row in candidates.itertuples(index=False):
+        if len(picked) >= top_n:
+            break
+        if row.symbol in picked_syms:
+            continue
+        sec = getattr(row, "sector", "Unknown")
+        if sector_counts.get(sec, 0) >= max_per_sector:
+            continue
+        picked.append({"symbol": row.symbol, "sector": sec, "upside_score": float(row.upside_score)})
+        picked_syms.add(row.symbol)
+        sector_counts[sec] = sector_counts.get(sec, 0) + 1
+
     return picked
 
 
@@ -229,6 +271,7 @@ def run_biweekly_backtest(
     top_n: int,
     rebalance_days: int,
     max_per_sector: int,
+    hold_rank_buffer: int,
     stop_loss_pct: float,
     use_regime_filter: bool,
     slippage_one_way: float,
@@ -249,7 +292,7 @@ def run_biweekly_backtest(
         if pending_target is not None:
             target_syms = {item["symbol"]: item for item in pending_target}
 
-            # 1a. Sell only stocks that dropped out of the new Top N
+            # 1a. Sell only stocks that dropped out of the buffered Top N
             for sym in list(positions.keys()):
                 if sym in target_syms:
                     continue
@@ -402,6 +445,8 @@ def run_biweekly_backtest(
                     rankings_by_date.get(dt),
                     top_n=top_n,
                     max_per_sector=max_per_sector,
+                    current_symbols=set(positions.keys()),
+                    hold_rank_buffer=hold_rank_buffer,
                 )
 
     last_dt = market_dates[-1]
@@ -409,6 +454,8 @@ def run_biweekly_backtest(
         rankings_by_date.get(last_dt),
         top_n=top_n,
         max_per_sector=max_per_sector,
+        current_symbols=None,
+        hold_rank_buffer=top_n,
     )
 
     return pd.DataFrame(equity_rows), pd.DataFrame(trades), latest_top10
@@ -472,6 +519,7 @@ def main() -> None:
     parser.add_argument("--top-n", type=int, default=10)
     parser.add_argument("--rebalance-days", type=int, default=10, help="10 trading days = 2 weeks")
     parser.add_argument("--max-per-sector", type=int, default=3)
+    parser.add_argument("--hold-rank-buffer", type=int, default=20, help="Keep held stocks if still in Top N")
     parser.add_argument("--stop-loss", type=float, default=0.08, help="Set 0 to disable intraday stop-loss")
     parser.add_argument("--regime-filter", action="store_true", help="Go to cash when Nifty < 50 DMA")
     parser.add_argument("--min-turnover-cr", type=float, default=10.0)
@@ -529,6 +577,7 @@ def main() -> None:
         top_n=args.top_n,
         rebalance_days=args.rebalance_days,
         max_per_sector=args.max_per_sector,
+        hold_rank_buffer=args.hold_rank_buffer,
         stop_loss_pct=args.stop_loss,
         use_regime_filter=args.regime_filter,
         slippage_one_way=args.slippage_bps / 10_000.0,
