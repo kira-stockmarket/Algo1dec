@@ -1,0 +1,58 @@
+name: Step 4A - V4 Dual-Sleeve Backtest & Chart
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        type: string
+        default: "2021-07-01"
+      oos_date:
+        description: "OOS holdout marker date (YYYY-MM-DD)"
+        type: string
+        default: "2025-04-27"
+      capital:
+        description: "Initial capital (INR)"
+        type: string
+        default: "500000"
+
+jobs:
+  v4-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run V4 Dual-Sleeve Backtest
+        run: |
+          python scripts/step4a_v4_backtest.py \
+            --start-date "${{ inputs.start_date }}" \
+            --oos-date "${{ inputs.oos_date }}" \
+            --capital "${{ inputs.capital }}" | tee v4_summary.txt
+
+          {
+            echo "## Step 4A: V4 Dual-Sleeve Backtest"
+            echo '```text'
+            cat v4_summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Chart & CSV Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4a-v4-backtest-${{ inputs.start_date }}
+          path: |
+            artifacts/step4a_v4_backtest_chart.png
+            artifacts/step4a_v4_equity.csv
+            artifacts/step4a_v4_trades.csv
+          retention-days: 30
