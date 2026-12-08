@@ -1,0 +1,64 @@
+name: Step 4B - 1-Day Top-1 Open-to-Close Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Scoring mode (ohlcv, ml, hybrid)"
+        type: choice
+        options: ["ohlcv", "ml", "hybrid"]
+        default: "ohlcv"
+      top_k:
+        description: "Number of top stocks per day (1 = single highest upside)"
+        type: string
+        default: "1"
+      stop_loss:
+        description: "Intraday stop-loss (0.03 = 3%, 0 = hold strictly to close)"
+        type: string
+        default: "0.03"
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        type: string
+        default: "2021-07-01"
+
+jobs:
+  one-day-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run 1-Day Top-1 Backtest
+        run: |
+          python scripts/step4b_1day_top1_backtest.py \
+            --mode "${{ inputs.mode }}" \
+            --top-k "${{ inputs.top_k }}" \
+            --stop-loss "${{ inputs.stop_loss }}" \
+            --start-date "${{ inputs.start_date }}" | tee step4b_summary.txt
+
+          {
+            echo "## Step 4B: 1-Day Open-to-Close Backtest"
+            echo '```text'
+            cat step4b_summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Chart & CSVs
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4b-1day-${{ inputs.mode }}-top${{ inputs.top_k }}
+          path: |
+            artifacts/step4b_1day_chart.png
+            artifacts/step4b_1day_equity.csv
+            artifacts/step4b_1day_trades.csv
+          retention-days: 30
