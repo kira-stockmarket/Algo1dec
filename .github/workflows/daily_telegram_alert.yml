@@ -1,0 +1,29 @@
+name: Daily Telegram EOD Brief & Exit Watcher
+
+on:
+  schedule:
+    - cron: "0 11 * * 1-5"   # 4:30 PM IST, Mon–Fri
+  workflow_dispatch:
+
+jobs:
+  send-telegram-brief:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow
+
+      - name: Run Exit Watcher & Send Telegram Alert
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/telegram_daily_alert.py
