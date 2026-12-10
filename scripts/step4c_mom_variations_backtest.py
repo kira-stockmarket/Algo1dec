@@ -1,8 +1,7 @@
 """
-Step 4c — Mom V4 Daily Rank-Fade & Rotation Backtest
-Tests exiting held stocks when their momentum fades (rank drops out of Top N
-or relative score collapses) and immediately replacing them with the highest
-momentum-score stock available.
+Step 4c — R7 ScoreFade Sanity Check (Robustness + OOS + Friction Stress Test)
+Verifies whether R7_ScoreFade_50pctTop1 is a genuine, robust edge vs V0_Base_MomV4
+or a lucky 0.50 parameter fluke.
 
 Outputs:
   - artifacts/step4c_mom_variations_summary.csv
@@ -29,22 +28,23 @@ ARTIFACTS_DIR = Path("artifacts")
 class VariantConfig:
     name: str
     group: str
-    rank_exit_cutoff: int | None = None      # Exit if stock falls outside Top N rank (None = disabled)
-    score_fade_ratio: float | None = None    # Exit if held score < ratio * top_replacement_score
-    use_50dma_exit: bool = True              # Keep Mom V4's 50 DMA trend-break exit
-    weekly_rank_check: bool = False          # If True, only run rank-fade check on Fridays
-    min_hold_days: int = 5                   # Prevent same-week whipsaw right after entry
+    score_fade_ratio: float | None = None
+    weekly_check: bool = False
+    cost_bps_per_side: float = 15.0
+    min_hold_days: int = 5
 
 
 VARIANTS: list[VariantConfig] = [
-    VariantConfig("V0_Base_MomV4", "Baseline", rank_exit_cutoff=None, use_50dma_exit=True),
-    VariantConfig("R1_DailyRank_Top15", "DailyRank", rank_exit_cutoff=15, use_50dma_exit=True),
-    VariantConfig("R2_DailyRank_Top20", "DailyRank", rank_exit_cutoff=20, use_50dma_exit=True),
-    VariantConfig("R3_DailyRank_Top25", "DailyRank", rank_exit_cutoff=25, use_50dma_exit=True),
-    VariantConfig("R4_DailyRank_Top30", "DailyRank", rank_exit_cutoff=30, use_50dma_exit=True),
-    VariantConfig("R5_PureRank_Top20_NoMA", "PureRank", rank_exit_cutoff=20, use_50dma_exit=False),
-    VariantConfig("R6_WeeklyRank_Top20", "WeeklyRank", rank_exit_cutoff=20, use_50dma_exit=True, weekly_rank_check=True),
-    VariantConfig("R7_ScoreFade_50pctTop1", "ScoreFade", score_fade_ratio=0.50, use_50dma_exit=True),
+    VariantConfig("V0_Base_MomV4", "Baseline", score_fade_ratio=None),
+    VariantConfig("S1_ScoreFade_35pct", "Plateau", score_fade_ratio=0.35),
+    VariantConfig("S2_ScoreFade_40pct", "Plateau", score_fade_ratio=0.40),
+    VariantConfig("S3_ScoreFade_45pct", "Plateau", score_fade_ratio=0.45),
+    VariantConfig("S4_ScoreFade_50pct", "Target", score_fade_ratio=0.50),
+    VariantConfig("S5_ScoreFade_55pct", "Plateau", score_fade_ratio=0.55),
+    VariantConfig("S6_ScoreFade_60pct", "Plateau", score_fade_ratio=0.60),
+    VariantConfig("S7_ScoreFade_65pct", "Plateau", score_fade_ratio=0.65),
+    VariantConfig("S8_Weekly_ScoreFade_50pct", "Weekly", score_fade_ratio=0.50, weekly_check=True),
+    VariantConfig("S9_ScoreFade_50pct_2xCost", "Stress", score_fade_ratio=0.50, cost_bps_per_side=30.0),
 ]
 
 
@@ -126,7 +126,6 @@ def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str,
 
         stocks[sym] = {
             "open": df["open"].to_numpy(dtype=float),
-            "high": df["high"].to_numpy(dtype=float),
             "low": df["low"].to_numpy(dtype=float),
             "close": df["close"].to_numpy(dtype=float),
             "sma50": df["sma50"].to_numpy(dtype=float),
@@ -138,25 +137,14 @@ def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str,
     return bench, stocks, sector_map
 
 
-def precompute_daily_rankings(
-    n_days: int,
-    stocks: dict[str, dict[str, np.ndarray]],
-) -> tuple[list[list[tuple[float, str]]], list[dict[str, int]]]:
+def precompute_daily_rankings(n_days: int, stocks: dict[str, dict[str, np.ndarray]]) -> list[list[tuple[float, str]]]:
     daily_ranked: list[list[tuple[float, str]]] = []
-    daily_rank_map: list[dict[str, int]] = []
-
     syms = list(stocks.keys())
     for i in range(n_days):
-        day_list: list[tuple[float, str]] = []
-        for sym in syms:
-            s = stocks[sym]
-            if s["qualified"][i]:
-                day_list.append((float(s["mom_score"][i]), sym))
+        day_list = [(float(stocks[sym]["mom_score"][i]), sym) for sym in syms if stocks[sym]["qualified"][i]]
         day_list.sort(key=lambda x: x[0], reverse=True)
         daily_ranked.append(day_list)
-        daily_rank_map.append({sym: rank for rank, (_, sym) in enumerate(day_list, start=1)})
-
-    return daily_ranked, daily_rank_map
+    return daily_ranked
 
 
 def run_variant(
@@ -165,12 +153,10 @@ def run_variant(
     stocks: dict[str, dict[str, np.ndarray]],
     sector_map: dict[str, str],
     daily_ranked: list[list[tuple[float, str]]],
-    daily_rank_map: list[dict[str, int]],
     initial_capital: float = 500_000.0,
     max_slots: int = 10,
     max_per_sector: int = 2,
     hard_stop_pct: float = 0.08,
-    cost_bps_per_side: float = 15.0,
     cash_yield_pa: float = 0.06,
 ) -> tuple[pd.Series, list[dict]]:
     n_days = len(bench)
@@ -178,8 +164,8 @@ def run_variant(
     dates = pd.DatetimeIndex(bench["date"])
     weekdays = dates.weekday.to_numpy()
 
-    cost_mult_buy = 1.0 + cost_bps_per_side / 10_000.0
-    cost_mult_sell = 1.0 - cost_bps_per_side / 10_000.0
+    cost_mult_buy = 1.0 + cfg.cost_bps_per_side / 10_000.0
+    cost_mult_sell = 1.0 - cfg.cost_bps_per_side / 10_000.0
     daily_cash_rate = (1.0 + cash_yield_pa) ** (1.0 / 252.0) - 1.0
 
     cash = initial_capital
@@ -214,7 +200,7 @@ def run_variant(
             )
             del positions[sym]
 
-        # 2. Execute pending next-day open buys (replacements + open slots)
+        # 2. Execute pending next-day open buys
         if pending_buys:
             mtm_eq = cash
             for sym, pos in positions.items():
@@ -245,7 +231,7 @@ def run_variant(
                 }
             pending_buys = []
 
-        # 3. Intraday Hard Stop-Loss Check (-8%)
+        # 3. Intraday Hard Stop-Loss (-8%) & EOD 50 DMA Exit
         for sym in list(positions.keys()):
             pos = positions[sym]
             s = stocks[sym]
@@ -270,24 +256,20 @@ def run_variant(
                 del positions[sym]
                 continue
 
-            # 4a. Optional 50 DMA Trend-Break Exit
-            if cfg.use_50dma_exit:
-                ma_now = s["sma50"][i]
-                ma_prev = s["sma50"][i - 1] if i > 0 else np.nan
-                c_prev = s["close"][i - 1] if i > 0 else np.nan
-                if np.isfinite(ma_now):
-                    below_2d = np.isfinite(ma_prev) and np.isfinite(c_prev) and (c < ma_now) and (c_prev < ma_prev)
-                    deep_below = c < 0.98 * ma_now
-                    if below_2d or deep_below:
-                        pos["pending_exit"] = True
-                        pos["exit_reason"] = "50DMA_EXIT"
+            ma_now = s["sma50"][i]
+            ma_prev = s["sma50"][i - 1] if i > 0 else np.nan
+            c_prev = s["close"][i - 1] if i > 0 else np.nan
+            if np.isfinite(ma_now):
+                below_2d = np.isfinite(ma_prev) and np.isfinite(c_prev) and (c < ma_now) and (c_prev < ma_prev)
+                deep_below = c < 0.98 * ma_now
+                if below_2d or deep_below:
+                    pos["pending_exit"] = True
+                    pos["exit_reason"] = "50DMA_EXIT"
 
-        # 4b. EOD Momentum-Fade Exit Check (Rank Cutoff or Relative Score Fade)
-        run_fade_today = (not cfg.weekly_rank_check) or (weekdays[i] == 4)
+        # 4. EOD Relative Score-Fade Check
         ranked_today = daily_ranked[i]
-        rank_map_today = daily_rank_map[i]
-
-        if run_fade_today and (cfg.rank_exit_cutoff is not None or cfg.score_fade_ratio is not None):
+        run_fade_today = (cfg.score_fade_ratio is not None) and ((not cfg.weekly_check) or (weekdays[i] == 4))
+        if run_fade_today:
             top_repl_score = 0.0
             for sc, cand_sym in ranked_today:
                 if cand_sym not in positions:
@@ -295,32 +277,23 @@ def run_variant(
                     break
 
             for sym, pos in positions.items():
-                if pos["pending_exit"]:
+                if pos["pending_exit"] or (i - pos["entry_idx"]) < cfg.min_hold_days:
                     continue
-                if (i - pos["entry_idx"]) < cfg.min_hold_days:
-                    continue
+                cur_score = stocks[sym]["mom_score"][i]
+                if (not np.isfinite(cur_score)) or (cur_score <= 0.0) or (
+                    top_repl_score > 0.0 and cur_score < cfg.score_fade_ratio * top_repl_score
+                ):
+                    pos["pending_exit"] = True
+                    pos["exit_reason"] = "SCORE_FADE"
 
-                if cfg.rank_exit_cutoff is not None:
-                    cur_rank = rank_map_today.get(sym, 999999)
-                    if cur_rank > cfg.rank_exit_cutoff:
-                        pos["pending_exit"] = True
-                        pos["exit_reason"] = f"RANK_FADE_>{cfg.rank_exit_cutoff}"
-                elif cfg.score_fade_ratio is not None:
-                    cur_score = stocks[sym]["mom_score"][i]
-                    if (not np.isfinite(cur_score)) or (cur_score <= 0.0) or (
-                        top_repl_score > 0.0 and cur_score < cfg.score_fade_ratio * top_repl_score
-                    ):
-                        pos["pending_exit"] = True
-                        pos["exit_reason"] = "SCORE_FADE"
-
-        # 5. Mark-to-market NAV at EOD
+        # 5. Mark-to-market NAV
         nav = cash
         for sym, pos in positions.items():
             c = stocks[sym]["close"][i]
             nav += pos["qty"] * (c if np.isfinite(c) else pos["entry_px"])
         nav_curve[i] = nav
 
-        # 6. EOD Replacement Scan — fill all open / exiting slots with highest Mom Score stocks
+        # 6. EOD Replacement Scan
         if i == n_days - 1 or not nifty_ok[i]:
             continue
 
@@ -352,7 +325,25 @@ def run_variant(
     return pd.Series(nav_curve, index=dates, name=cfg.name), trades
 
 
-def summarize(name: str, group: str, nav: pd.Series, trades: list[dict]) -> dict:
+def subperiod_cagr(nav: pd.Series, start: str, end: str | None = None) -> float:
+    sub = nav[nav.index >= pd.Timestamp(start)]
+    if end is not None:
+        sub = sub[sub.index <= pd.Timestamp(end)]
+    if len(sub) < 20:
+        return np.nan
+    yrs = max((sub.index[-1] - sub.index[0]).days / 365.25, 1e-6)
+    return round(((sub.iloc[-1] / sub.iloc[0]) ** (1.0 / yrs) - 1.0) * 100.0, 2)
+
+
+def subperiod_maxdd(nav: pd.Series, start: str) -> float:
+    sub = nav[nav.index >= pd.Timestamp(start)]
+    if len(sub) < 20:
+        return np.nan
+    dd = sub / sub.cummax() - 1.0
+    return round(float(dd.min()) * 100.0, 2)
+
+
+def summarize(cfg: VariantConfig, nav: pd.Series, trades: list[dict]) -> dict:
     years = max((nav.index[-1] - nav.index[0]).days / 365.25, 1e-6)
     cagr = (nav.iloc[-1] / nav.iloc[0]) ** (1.0 / years) - 1.0
     rets = nav.pct_change().fillna(0.0)
@@ -365,68 +356,63 @@ def summarize(name: str, group: str, nav: pd.Series, trades: list[dict]) -> dict
     tr_df = pd.DataFrame(trades)
     n_trades = len(tr_df)
     win_rate = float((tr_df["ret_net"] > 0).mean()) if n_trades else 0.0
-    avg_win = float(tr_df.loc[tr_df["ret_net"] > 0, "ret_net"].mean()) if (n_trades and (tr_df["ret_net"] > 0).any()) else 0.0
-    avg_loss = float(tr_df.loc[tr_df["ret_net"] <= 0, "ret_net"].mean()) if (n_trades and (tr_df["ret_net"] <= 0).any()) else 0.0
     avg_hold = float(tr_df["hold_days"].mean()) if n_trades else 0.0
-    fade_exits = int(tr_df["reason"].str.contains("FADE", na=False).sum()) if n_trades else 0
 
     return {
-        "variant": name,
-        "group": group,
+        "variant": cfg.name,
+        "group": cfg.group,
         "final_lakhs": round(float(nav.iloc[-1]) / 1e5, 2),
-        "cagr_pct": round(cagr * 100.0, 2),
-        "max_dd_pct": round(max_dd * 100.0, 2),
+        "cagr_full": round(cagr * 100.0, 2),
+        "max_dd_full": round(max_dd * 100.0, 2),
         "sharpe": round(sharpe, 2),
         "calmar": round(calmar, 2),
+        "cagr_14_19": subperiod_cagr(nav, "2014-01-01", "2019-12-31"),
+        "cagr_20_24": subperiod_cagr(nav, "2020-01-01", "2024-12-31"),
+        "oos_cagr_25_26": subperiod_cagr(nav, "2025-04-01"),
+        "oos_dd_25_26": subperiod_maxdd(nav, "2025-04-01"),
         "trades": n_trades,
-        "fade_exits": fade_exits,
-        "win_rate_pct": round(win_rate * 100.0, 1),
-        "avg_win_pct": round(avg_win * 100.0, 1),
-        "avg_loss_pct": round(avg_loss * 100.0, 1),
-        "avg_hold_days": round(avg_hold, 1),
+        "win_rate": round(win_rate * 100.0, 1),
+        "avg_hold": round(avg_hold, 1),
     }
 
 
-def plot_comparison(navs: dict[str, pd.Series], bench: pd.DataFrame, out_path: Path) -> None:
+def plot_sanity_check(summary_df: pd.DataFrame, navs: dict[str, pd.Series], bench: pd.DataFrame, out_path: Path) -> None:
     plt.style.use("dark_background")
-    fig, axes = plt.subplots(2, 1, figsize=(14, 10), gridspec_kw={"height_ratios": [2.2, 1.0]}, sharex=True)
+    fig, axes = plt.subplots(2, 1, figsize=(14, 10), gridspec_kw={"height_ratios": [1.2, 1.8]})
 
     ax1 = axes[0]
-    nifty_nav = (bench["close"] / bench["close"].iloc[0]) * 5.0
-    ax1.plot(bench["date"], nifty_nav, label="Nifty 50", color="#888888", linestyle="--", linewidth=1.2)
-
-    palette = [
-        "#00e676", "#ff5252", "#29b6f6", "#ffd54f",
-        "#ab47bc", "#ff7043", "#26c6da", "#ffffff",
-    ]
-    for idx, (name, s) in enumerate(navs.items()):
-        lw = 2.4 if name in ("V0_Base_MomV4", "R2_DailyRank_Top20", "R6_WeeklyRank_Top20", "R7_ScoreFade_50pctTop1") else 1.3
-        ax1.plot(s.index, s / 1e5, label=name, color=palette[idx % len(palette)], linewidth=lw)
-
-    ax1.set_yscale("log")
-    ax1.set_ylabel("Portfolio Value (₹ Lakhs, Log)")
-    ax1.set_title("Mom V4: Baseline vs. Daily Momentum-Fade Rotation (₹5.0L Start)")
-    ax1.grid(alpha=0.2)
-    ax1.legend(loc="upper left", ncol=2, fontsize=8.5)
+    order = [v.name for v in VARIANTS]
+    df_p = summary_df.set_index("variant").loc[order].reset_index()
+    x = np.arange(len(df_p))
+    w = 0.38
+    ax1.bar(x - w / 2, df_p["cagr_full"], width=w, label="Full 2014–2026 CAGR (%)", color="#00e676")
+    ax1.bar(x + w / 2, df_p["oos_cagr_25_26"].fillna(0), width=w, label="OOS (Apr 2025–2026) CAGR (%)", color="#29b6f6")
+    base_full = float(df_p.loc[df_p["variant"] == "V0_Base_MomV4", "cagr_full"].iloc[0])
+    ax1.axhline(base_full, color="#ffd54f", linestyle="--", linewidth=1.2, label=f"Baseline Full CAGR ({base_full:.1f}%)")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(df_p["variant"], rotation=25, ha="right", fontsize=8.5)
+    ax1.set_ylabel("CAGR (%)")
+    ax1.set_title("R7 ScoreFade Sanity Check: Parameter Plateau & OOS Holdout Performance")
+    ax1.grid(axis="y", alpha=0.2)
+    ax1.legend(loc="upper right", fontsize=8.5)
 
     ax2 = axes[1]
-    focus = ["V0_Base_MomV4", "R1_DailyRank_Top15", "R2_DailyRank_Top20", "R6_WeeklyRank_Top20", "R7_ScoreFade_50pctTop1"]
-    focus_colors = {
-        "V0_Base_MomV4": "#00e676",
-        "R1_DailyRank_Top15": "#ff5252",
-        "R2_DailyRank_Top20": "#29b6f6",
-        "R6_WeeklyRank_Top20": "#26c6da",
-        "R7_ScoreFade_50pctTop1": "#ffffff",
-    }
-    for name in focus:
+    nifty_nav = (bench["close"] / bench["close"].iloc[0]) * 5.0
+    ax2.plot(bench["date"], nifty_nav, label="Nifty 50", color="#888888", linestyle="--", linewidth=1.2)
+    focus = [
+        ("V0_Base_MomV4", "#ffd54f", 2.2),
+        ("S4_ScoreFade_50pct", "#00e676", 2.4),
+        ("S8_Weekly_ScoreFade_50pct", "#29b6f6", 1.8),
+        ("S9_ScoreFade_50pct_2xCost", "#ff5252", 1.8),
+    ]
+    for name, color, lw in focus:
         if name in navs:
-            s = navs[name]
-            dd = (s / s.cummax() - 1.0) * 100.0
-            ax2.plot(dd.index, dd, label=name, color=focus_colors[name], linewidth=1.4)
-
-    ax2.set_ylabel("Drawdown (%)")
+            ax2.plot(navs[name].index, navs[name] / 1e5, label=name, color=color, linewidth=lw)
+    ax2.axvline(pd.Timestamp("2025-04-01"), color="#ff5252", linestyle=":", linewidth=1.2, label="OOS Start (Apr 2025)")
+    ax2.set_yscale("log")
+    ax2.set_ylabel("Portfolio Value (₹ Lakhs, Log)")
     ax2.grid(alpha=0.2)
-    ax2.legend(loc="lower left", ncol=3, fontsize=8.5)
+    ax2.legend(loc="upper left", ncol=2, fontsize=8.5)
 
     plt.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -442,7 +428,7 @@ def main() -> None:
     args = parser.parse_args()
 
     bench, stocks, sector_map = load_market_data(args.start_date)
-    daily_ranked, daily_rank_map = precompute_daily_rankings(len(bench), stocks)
+    daily_ranked = precompute_daily_rankings(len(bench), stocks)
 
     navs: dict[str, pd.Series] = {}
     summary_rows: list[dict] = []
@@ -454,21 +440,20 @@ def main() -> None:
             stocks=stocks,
             sector_map=sector_map,
             daily_ranked=daily_ranked,
-            daily_rank_map=daily_rank_map,
             initial_capital=args.capital,
             cash_yield_pa=args.cash_yield,
         )
         navs[v.name] = nav
-        summary_rows.append(summarize(v.name, v.group, nav, trades))
+        summary_rows.append(summarize(v, nav, trades))
 
-    summary_df = pd.DataFrame(summary_rows).sort_values("cagr_pct", ascending=False).reset_index(drop=True)
+    summary_df = pd.DataFrame(summary_rows)
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     out_csv = ARTIFACTS_DIR / "step4c_mom_variations_summary.csv"
     out_png = ARTIFACTS_DIR / "step4c_mom_variations_chart.png"
     summary_df.to_csv(out_csv, index=False)
-    plot_comparison(navs, bench, out_png)
+    plot_sanity_check(summary_df, navs, bench, out_png)
 
-    print("\n=== MOM V4 DAILY RANK-FADE ROTATION SUMMARY ===")
+    print("\n=== R7 SCORE-FADE SANITY CHECK SUMMARY ===")
     print(summary_df.to_string(index=False))
     print(f"\nSaved: {out_csv} and {out_png}")
 
