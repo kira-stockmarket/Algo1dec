@@ -63,13 +63,15 @@ def load_config(capital_override: float | None = None) -> dict:
         "target_pct": float(s4.get("target_pct", s3.get("target_pct", 0.20))),
         "stop_pct_ml": float(s4.get("stop_pct_ml", s4.get("stop_pct", s3.get("stop_pct", 0.08)))),
         "horizon_sessions": int(s4.get("horizon_sessions", s3.get("horizon_sessions", 22))),
-        # Sleeve B: Mom V4 (10 Slots, Nifty > 50 DMA, 2-Day / -2% below 50 DMA Exit)
+        # Sleeve B: Mom V4 (10 Slots, Nifty > 50 DMA, 2d/-2% 50 DMA + ScoreFade 45% Exit)
         "mom_max_positions": 10,
         "mom_max_per_sector": 2,
         "stop_pct_mom": 0.08,
         "min_turnover_cr_mom": 10.0,
         "sma50_exit_days": 2,
         "sma50_exit_buffer_pct": 0.02,
+        "mom_score_fade_ratio": 0.45,
+        "mom_min_hold_days": 5,
         # Execution costs
         "slippage_one_way": float(s4.get("slippage_one_way", 0.0015)),
         "dp_charge": float(s4.get("dp_charge", 15.93)),
@@ -84,15 +86,15 @@ def load_market_data(
     sector_map: dict[str, str],
     dates_needed: set[pd.Timestamp],
 ) -> tuple[
-    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
+    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]],
     dict[pd.Timestamp, pd.DataFrame],
 ]:
     """
     Loads raw OHLCV for all symbols and precomputes:
-      - ohlc_map[sym][dt] = (open, high, low, close, sma50)
+      - ohlc_map[sym][dt] = (open, high, low, close, sma50, mom_score)
       - mom_by_date[dt]   = Quality Leaders ranked by risk-adjusted 3M/6M momentum
     """
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]] = {}
+    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float, float]]] = {}
     mom_chunks: list[pd.DataFrame] = []
     min_dt = min(dates_needed)
 
@@ -159,6 +161,7 @@ def load_market_data(
                 float(row.low),
                 float(row.close),
                 float(row.sma50) if np.isfinite(row.sma50) else np.nan,
+                float(row.mom_score) if np.isfinite(row.mom_score) else np.nan,
             )
             for row in sub.itertuples(index=False)
             if np.isfinite(row.open) and row.open > 0 and np.isfinite(row.close) and row.close > 0
@@ -188,7 +191,7 @@ def load_market_data(
 def main() -> None:
     t0 = time.time()
     parser = argparse.ArgumentParser(
-        description="Step 4B: Final Dual-Sleeve V4 (50% ML 22d + 50% Mom V4 w/ 2d/-2% 50DMA Exit)."
+        description="Step 4B: Final Dual-Sleeve V4 (50% ML 22d + 50% Mom V4 w/ 2d/-2% 50DMA + ScoreFade 45% Exit)."
     )
     parser.add_argument("--reset", action="store_true", help="Reset paper-trading ledger to fresh starting capital.")
     parser.add_argument("--capital", type=float, default=None)
@@ -276,7 +279,8 @@ def main() -> None:
         .set_index("symbol")["sector"]
         .to_dict()
     )
-    symbols = sorted(signals_df["symbol"].unique())
+    open_syms = {p["symbol"] for p in state.get("open_positions", [])}
+    symbols = sorted(set(signals_df["symbol"].unique()) | open_syms)
     ohlc_map, mom_by_date = load_market_data(symbols, sector_map, set(dates_to_process))
 
     sig_by_date = {
@@ -292,6 +296,8 @@ def main() -> None:
     horizon = int(cfg["horizon_sessions"])
     sma50_exit_days = int(cfg["sma50_exit_days"])
     sma50_exit_buffer = float(cfg["sma50_exit_buffer_pct"])
+    mom_score_fade_ratio = float(cfg["mom_score_fade_ratio"])
+    mom_min_hold_days = int(cfg["mom_min_hold_days"])
 
     new_closed: list[dict] = []
     new_equity: list[dict] = []
@@ -299,7 +305,47 @@ def main() -> None:
     for dt in dates_to_process:
         dt_str = str(dt.date())
 
-        # 1. Execute pending BUY orders from prior close at today's Open
+        # 1A. Execute pending next-open SELL orders FIRST (frees cash for same-morning swaps)
+        remaining_open = []
+        for pos in state["open_positions"]:
+            if not pos.get("exit_next_open"):
+                remaining_open.append(pos)
+                continue
+            sleeve = SLEEVE_ML if pos["sleeve"] == SLEEVE_ML else SLEEVE_MOM
+            cash_key = "cash_ml" if sleeve == SLEEVE_ML else "cash_mom"
+            bar = ohlc_map.get(pos["symbol"], {}).get(dt)
+            if bar is None:
+                remaining_open.append(pos)
+                continue
+
+            open_px = bar[0]
+            pos["days_held"] += 1
+            sell_notional = pos["qty"] * open_px
+            sell_cost = calc_sell_cost(sell_notional, slip, dp_charge)
+            state[cash_key] += sell_notional - sell_cost
+
+            cost_basis = (pos["qty"] * pos["entry_px"]) + pos["buy_cost"]
+            net_pnl = (sell_notional - sell_cost) - cost_basis
+            reason = pos.get("exit_reason") or "sma50_v4_exit"
+            new_closed.append(
+                {
+                    "sleeve": sleeve,
+                    "entry_date": pos["entry_date"],
+                    "exit_date": dt_str,
+                    "symbol": pos["symbol"],
+                    "sector": pos["sector"],
+                    "qty": pos["qty"],
+                    "entry_px": pos["entry_px"],
+                    "exit_px": round(open_px, 2),
+                    "days_held": pos["days_held"],
+                    "exit_reason": reason,
+                    "net_pnl": round(net_pnl, 2),
+                    "net_ret": round(net_pnl / cost_basis, 5),
+                }
+            )
+        state["open_positions"] = remaining_open
+
+        # 1B. Execute pending BUY orders from prior close at today's Open
         for order in state["pending_buys"]:
             sleeve = SLEEVE_ML if order["sleeve"] == SLEEVE_ML else SLEEVE_MOM
             cash_key = "cash_ml" if sleeve == SLEEVE_ML else "cash_mom"
@@ -307,7 +353,7 @@ def main() -> None:
             if bar is None:
                 continue
 
-            open_px, _, _, _, sma50 = bar
+            open_px, _, _, _, sma50, mom_sc = bar
             alloc = min(float(order["alloc_cash"]), state[cash_key] * 0.995)
             qty = int(alloc // (open_px * (1.0 + 0.0012 + slip)))
             if qty <= 0:
@@ -337,14 +383,16 @@ def main() -> None:
                     "days_held": 0,
                     "last_close": round(open_px, 2),
                     "last_sma50": round(sma50, 2) if np.isfinite(sma50) else None,
+                    "last_mom_score": round(mom_sc, 2) if np.isfinite(mom_sc) else None,
                     "score": order.get("score"),
                     "below_sma50_streak": 0,
                     "exit_next_open": False,
+                    "exit_reason": None,
                 }
             )
         state["pending_buys"] = []
 
-        # 2. Mark open positions against today's OHLC and process exits
+        # 2. Mark open positions against today's OHLC and process intraday / EOD exits
         still_open = []
         for pos in state["open_positions"]:
             sleeve = SLEEVE_ML if pos["sleeve"] == SLEEVE_ML else SLEEVE_MOM
@@ -355,15 +403,14 @@ def main() -> None:
                 still_open.append(pos)
                 continue
 
-            o, h, l, c, sma50 = bar
+            o, h, l, c, sma50, mom_sc = bar
             pos["days_held"] += 1
             pos["last_close"] = round(c, 2)
             pos["last_sma50"] = round(sma50, 2) if np.isfinite(sma50) else None
+            pos["last_mom_score"] = round(mom_sc, 2) if np.isfinite(mom_sc) else None
             exit_px, reason = None, None
 
-            if pos.get("exit_next_open"):
-                exit_px, reason = o, "sma50_v4_exit"
-            elif pos["days_held"] == 1:
+            if pos["days_held"] == 1:
                 if l <= pos["stop_px"]:
                     exit_px, reason = pos["stop_px"], "stop"
                 elif pos["target_px"] is not None and h >= pos["target_px"]:
@@ -405,18 +452,44 @@ def main() -> None:
                     }
                 )
             else:
-                # V4 Exit Rule for Mom V4: exit next open after 2 consecutive closes < 50 DMA
-                # OR a single close <= -2% below 50 DMA.
+                # V4 Exit Rule 1 for Mom V4: 2 consecutive closes < 50 DMA OR <= -2% below 50 DMA
                 if sleeve == SLEEVE_MOM and np.isfinite(sma50):
                     if c < sma50:
                         pos["below_sma50_streak"] = int(pos.get("below_sma50_streak", 0)) + 1
                         if pos["below_sma50_streak"] >= sma50_exit_days or c <= sma50 * (1.0 - sma50_exit_buffer):
                             pos["exit_next_open"] = True
+                            pos["exit_reason"] = "sma50_v4_exit"
                     else:
                         pos["below_sma50_streak"] = 0
                 still_open.append(pos)
 
         state["open_positions"] = still_open
+
+        # 2B. V4 Exit Rule 2 for Mom V4: Relative ScoreFade 45% (after >= 5 trading days held)
+        mom_open_all = [p for p in state["open_positions"] if p["sleeve"] == SLEEVE_MOM]
+        held_mom_syms = {p["symbol"] for p in mom_open_all}
+
+        top_repl_score = 0.0
+        if dt in mom_by_date:
+            day_mom_elig = mom_by_date[dt]
+            day_mom_elig = day_mom_elig[
+                day_mom_elig["med_to_20_cr"].fillna(float(cfg["min_turnover_cr_mom"])) >= float(cfg["min_turnover_cr_mom"])
+            ]
+            for row in day_mom_elig.itertuples(index=False):
+                if row.symbol not in held_mom_syms:
+                    top_repl_score = float(row.mom_score)
+                    break
+
+        for pos in mom_open_all:
+            if pos.get("exit_next_open") or int(pos.get("days_held", 0)) < mom_min_hold_days:
+                continue
+            bar = ohlc_map.get(pos["symbol"], {}).get(dt)
+            cur_score = bar[5] if bar is not None else np.nan
+            if (not np.isfinite(cur_score)) or (cur_score <= 0.0) or (
+                top_repl_score > 0.0 and cur_score < mom_score_fade_ratio * top_repl_score
+            ):
+                pos["exit_next_open"] = True
+                pos["exit_reason"] = "score_fade_45"
 
         # 3. Record end-of-day NAV per sleeve and combined
         inv_ml = sum(p["qty"] * p["last_close"] for p in state["open_positions"] if p["sleeve"] == SLEEVE_ML)
@@ -489,25 +562,32 @@ def main() -> None:
                 avail_cash -= alloc
                 ml_slots_free -= 1
 
-        # 4B. Queue next-morning BUY orders for Sleeve B (Mom V4)
-        mom_open = [p for p in state["open_positions"] if p["sleeve"] == SLEEVE_MOM]
-        mom_slots_free = int(cfg["mom_max_positions"]) - len(mom_open)
+        # 4B. Queue next-morning BUY orders for Sleeve B (Mom V4 — includes immediate swap replacements)
+        mom_staying = [p for p in mom_open_all if not p.get("exit_next_open")]
+        mom_exiting = [p for p in mom_open_all if p.get("exit_next_open")]
+        mom_slots_free = int(cfg["mom_max_positions"]) - len(mom_staying)
+
         if mom_slots_free > 0 and dt in nifty_above_50 and dt in mom_by_date:
             day_mom = mom_by_date[dt]
             eligible = day_mom[
                 day_mom["med_to_20_cr"].fillna(float(cfg["min_turnover_cr_mom"])) >= float(cfg["min_turnover_cr_mom"])
             ]
-            held_mom = {p["symbol"] for p in mom_open}
+            # Exclude both staying and exiting Mom V4 symbols so we don't re-buy an exiting stock
+            blocked_mom = {p["symbol"] for p in mom_open_all}
             sec_mom: dict[str, int] = {}
-            for p in mom_open:
+            for p in mom_staying:
                 sec_mom[p["sector"]] = sec_mom.get(p["sector"], 0) + 1
 
+            est_exit_proceeds = sum(
+                max(0.0, (p["qty"] * p["last_close"]) - calc_sell_cost(p["qty"] * p["last_close"], slip, dp_charge))
+                for p in mom_exiting
+            )
             base_slot = nav_mom / int(cfg["mom_max_positions"])
-            avail_cash = state["cash_mom"]
+            avail_cash = state["cash_mom"] + est_exit_proceeds
             for row in eligible.itertuples(index=False):
                 if mom_slots_free <= 0 or avail_cash < base_slot * 0.25:
                     break
-                if row.symbol in held_mom or sec_mom.get(row.sector, 0) >= int(cfg["mom_max_per_sector"]):
+                if row.symbol in blocked_mom or sec_mom.get(row.sector, 0) >= int(cfg["mom_max_per_sector"]):
                     continue
                 alloc = min(base_slot, avail_cash)
                 ref_c = float(row.close)
@@ -530,7 +610,7 @@ def main() -> None:
                         "stop_ref": round(ref_c * (1.0 - stop_pct_mom), 2),
                     }
                 )
-                held_mom.add(row.symbol)
+                blocked_mom.add(row.symbol)
                 sec_mom[row.sector] = sec_mom.get(row.sector, 0) + 1
                 avail_cash -= alloc
                 mom_slots_free -= 1
@@ -572,7 +652,7 @@ def main() -> None:
         f"# Daily Dual-Sleeve V4 Order Sheet — {state['last_processed_date']}",
         f"- **Combined NAV:** ₹{nav:,.2f} (**{total_ret:+.2%}** vs ₹{state['initial_capital']:,.0f}) | **Regime:** {regime}",
         f"- **Sleeve A ({SLEEVE_ML}):** ₹{nav_ml:,.2f} ({ml_ret:+.2%}) | Cash: ₹{state['cash_ml']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == SLEEVE_ML)}/{cfg['ml_max_positions']}",
-        f"- **Sleeve B ({SLEEVE_MOM} — 2d/-2% 50DMA):** ₹{nav_mom:,.2f} ({mom_ret:+.2%}) | Cash: ₹{state['cash_mom']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == SLEEVE_MOM)}/{cfg['mom_max_positions']}",
+        f"- **Sleeve B ({SLEEVE_MOM} — 50DMA + ScoreFade 45%):** ₹{nav_mom:,.2f} ({mom_ret:+.2%}) | Cash: ₹{state['cash_mom']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == SLEEVE_MOM)}/{cfg['mom_max_positions']}",
         "",
         "## 1. Pending BUY Orders (Execute Next Session Open)",
     ]
@@ -586,28 +666,30 @@ def main() -> None:
             ]
         )
         for o in state["pending_buys"]:
-            tgt_str = f"₹{o['target_ref']:.2f}" if o.get("target_ref") is not None else "2d/-2% 50 DMA"
+            tgt_str = f"₹{o['target_ref']:.2f}" if o.get("target_ref") is not None else "50DMA / SF45%"
             lines.append(
                 f"| {o['sleeve']} | **{o['symbol']}** | {o['sector']} | {o['ref_close']:.2f} | {o['est_qty']} | "
                 f"₹{o['alloc_cash']:,.0f} | {o.get('score_label', '')} | {tgt_str} | {o['stop_ref']:.2f} |"
             )
 
-    lines.extend(["", "## 2. Pending SELL Orders (Next Session Open — V4 2d / -2% 50 DMA Exit)"])
+    lines.extend(["", "## 2. Pending SELL Orders (Next Session Open — 50 DMA / ScoreFade 45% Exit)"])
     if not pending_sells:
         lines.append("_No pending next-open SELL orders._")
     else:
         lines.extend(
             [
-                "| Sleeve | Symbol | Qty | Entry (₹) | CMP (₹) | 50 DMA (₹) | Unrealized |",
-                "|---|---|---:|---:|---:|---:|---:|",
+                "| Sleeve | Symbol | Reason | Qty | Entry (₹) | CMP (₹) | 50 DMA (₹) | Mom Score | Unrealized |",
+                "|---|---|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for p in pending_sells:
             unr = (p["last_close"] / p["entry_px"]) - 1.0
             dma_s = f"{p['last_sma50']:.2f}" if p.get("last_sma50") is not None else "—"
+            sc_s = f"{p['last_mom_score']:.2f}" if p.get("last_mom_score") is not None else "—"
+            rsn = p.get("exit_reason") or "sma50_v4_exit"
             lines.append(
-                f"| {p['sleeve']} | **{p['symbol']}** | {p['qty']} | {p['entry_px']:.2f} | "
-                f"{p['last_close']:.2f} | {dma_s} | {unr:+.2%} |"
+                f"| {p['sleeve']} | **{p['symbol']}** | `{rsn}` | {p['qty']} | {p['entry_px']:.2f} | "
+                f"{p['last_close']:.2f} | {dma_s} | {sc_s} | {unr:+.2%} |"
             )
 
     lines.extend(["", "## 3. Active Open Positions"])
@@ -616,7 +698,7 @@ def main() -> None:
     else:
         lines.extend(
             [
-                "| Sleeve | Symbol | Entry Date | Days | Qty | Entry (₹) | CMP (₹) | Unrealized | Stop (₹) | Target / 50 DMA |",
+                "| Sleeve | Symbol | Entry Date | Days | Qty | Entry (₹) | CMP (₹) | Unrealized | Stop (₹) | Target / Status |",
                 "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -625,11 +707,12 @@ def main() -> None:
             days_str = f"{p['days_held']}/{horizon}" if p["sleeve"] == SLEEVE_ML else f"{p['days_held']}d"
             if p.get("target_px") is not None:
                 tgt_col = f"Tgt ₹{p['target_px']:.2f}"
+            elif p.get("exit_next_open"):
+                rsn = p.get("exit_reason") or "sma50_v4_exit"
+                tgt_col = "EXIT (ScoreFade 45%)" if rsn == "score_fade_45" else f"EXIT < 50D (₹{p.get('last_sma50', 0):.2f})"
             elif p.get("last_sma50") is not None:
                 streak = int(p.get("below_sma50_streak", 0))
-                if p.get("exit_next_open"):
-                    tgt_col = f"EXIT < 50D (₹{p['last_sma50']:.2f})"
-                elif streak == 1:
+                if streak == 1:
                     tgt_col = f"50D ₹{p['last_sma50']:.2f} (Day 1 < 50D)"
                 else:
                     tgt_col = f"50D ₹{p['last_sma50']:.2f}"
