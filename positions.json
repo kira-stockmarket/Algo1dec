@@ -1,9 +1,5 @@
 {
-  "total_capital": 500000,
-  "ml_22d": [
-    { "symbol": "TRENT", "entry_date": "2026-11-20", "entry_price": 6250.0 }
-  ],
-  "mom_v4": [
-    { "symbol": "DIXON", "entry_date": "2026-10-15", "entry_price": 14100.0 }
-  ]
+  "total_capital": 100000,
+  "ml_22d": [ ],
+  "mom_v4": [ ]
 }
