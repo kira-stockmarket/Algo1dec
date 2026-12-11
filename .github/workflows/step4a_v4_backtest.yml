@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       start_date:
-        description: "Backtest start date (YYYY-MM-DD)"
-        type: string
-        default: "2021-07-01"
-      oos_date:
-        description: "OOS holdout marker date (YYYY-MM-DD)"
-        type: string
-        default: "2025-04-27"
+        description: "Start date (2020-01-01, 2021-01-01, or 2014-01-01)"
+        required: true
+        default: "2020-01-01"
       capital:
-        description: "Initial capital (INR)"
-        type: string
+        description: "Initial capital in INR (split 50/50)"
+        required: true
         default: "500000"
+      cash_yield:
+        description: "Idle cash yield p.a. (e.g., 0.06)"
+        required: true
+        default: "0.06"
 
 jobs:
   v4-backtest:
@@ -33,24 +33,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install pandas numpy pyarrow matplotlib
 
-      - name: Run V4 Dual-Sleeve Backtest
+      - name: Run Final V4 Dual-Sleeve Backtest (Annual Rebal + Trade Sheet)
         run: |
           python scripts/step4a_v4_backtest.py \
-            --start-date "${{ inputs.start_date }}" \
-            --oos-date "${{ inputs.oos_date }}" \
-            --capital "${{ inputs.capital }}" | tee v4_summary.txt
+            --start-date "${{ github.event.inputs.start_date }}" \
+            --capital "${{ github.event.inputs.capital }}" \
+            --cash-yield "${{ github.event.inputs.cash_yield }}"
 
-          {
-            echo "## Step 4A: V4 Dual-Sleeve Backtest"
-            echo '```text'
-            cat v4_summary.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify Generated Files
+        run: ls -lh artifacts/step4a_v4_*
 
-          - name: Upload V4 Backtest & Trade Sheet
+      - name: Upload V4 Backtest & Complete Trade Sheet
         uses: actions/upload-artifact@v4
         with:
-          name: step4a-v4-final-backtest
+          name: step4a-v4-final-${{ github.event.inputs.start_date }}
+          if-no-files-found: error
           path: |
             artifacts/step4a_v4_summary.csv
             artifacts/step4a_v4_yearly.csv
@@ -58,4 +55,3 @@ jobs:
             artifacts/step4a_v4_rebalances.csv
             artifacts/step4a_v4_equity_curve.csv
             artifacts/step4a_v4_chart.png
-          retention-days: 30
