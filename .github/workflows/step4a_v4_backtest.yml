@@ -1,23 +1,28 @@
-name: Step 4A - V4 Dual-Sleeve Backtest & Chart
+name: Step 4A - Final Dual-Sleeve V4 Backtest
 
 on:
   workflow_dispatch:
     inputs:
       start_date:
-        description: "Start date (2020-01-01, 2021-01-01, or 2014-01-01)"
+        description: "Start date (YYYY-MM-DD, e.g. 2020-01-01)"
         required: true
         default: "2020-01-01"
       capital:
         description: "Initial capital in INR (split 50/50)"
         required: true
         default: "500000"
-      cash_yield:
-        description: "Idle cash yield p.a. (e.g., 0.06)"
+      annual_rebalance:
+        description: "Enable annual Jan-1 50/50 rebalance (45%-55% band)"
         required: true
-        default: "0.06"
+        type: boolean
+        default: true
+      cash_yield:
+        description: "Idle cash yield p.a. (0.0 matches live Step 4B; 0.06 for Liquid Bees)"
+        required: true
+        default: "0.0"
 
 jobs:
-  v4-backtest:
+  final-backtest:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,25 +38,28 @@ jobs:
           python -m pip install --upgrade pip
           pip install pandas numpy pyarrow matplotlib
 
-      - name: Run Final V4 Dual-Sleeve Backtest (Annual Rebal + Trade Sheet)
+      - name: Run Final Dual-Sleeve V4 Backtest
         run: |
+          REBAL_FLAG=""
+          if [ "${{ github.event.inputs.annual_rebalance }}" != "true" ]; then
+            REBAL_FLAG="--no-rebalance"
+          fi
           python scripts/step4a_v4_backtest.py \
             --start-date "${{ github.event.inputs.start_date }}" \
             --capital "${{ github.event.inputs.capital }}" \
-            --cash-yield "${{ github.event.inputs.cash_yield }}"
+            --cash-yield "${{ github.event.inputs.cash_yield }}" \
+            $REBAL_FLAG
 
-      - name: Verify Generated Files
-        run: ls -lh artifacts/step4a_v4_*
-
-      - name: Upload V4 Backtest & Complete Trade Sheet
+      - name: Upload Final Backtest Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: step4a-v4-final-${{ github.event.inputs.start_date }}
+          name: final-v4-backtest-${{ github.event.inputs.start_date }}
           if-no-files-found: error
           path: |
-            artifacts/step4a_v4_summary.csv
-            artifacts/step4a_v4_yearly.csv
-            artifacts/step4a_v4_trades.csv
-            artifacts/step4a_v4_rebalances.csv
-            artifacts/step4a_v4_equity_curve.csv
-            artifacts/step4a_v4_chart.png
+            artifacts/final_backtest_summary.csv
+            artifacts/final_backtest_yearly.csv
+            artifacts/final_backtest_trades.csv
+            artifacts/final_backtest_open_positions.csv
+            artifacts/final_backtest_rebalances.csv
+            artifacts/final_backtest_equity_curve.csv
+            artifacts/final_backtest_chart.png
