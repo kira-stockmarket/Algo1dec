@@ -1,0 +1,48 @@
+name: Step 4G - Portfolio Upgrades & ML 22d Drought Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      slippage:
+        description: "Base one-way slippage (default 0.0015 = 15 bps)"
+        required: true
+        default: "0.0015"
+      stress_slippage:
+        description: "Stress one-way slippage (default 0.0025 = 25 bps)"
+        required: true
+        default: "0.0025"
+
+jobs:
+  portfolio-upgrades:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run Step 4G Portfolio Upgrades & ML 22d Drought Audit
+        run: |
+          python scripts/step4g_portfolio_upgrades_lab.py \
+            --slippage "${{ github.event.inputs.slippage }}" \
+            --stress-slippage "${{ github.event.inputs.stress_slippage }}"
+
+      - name: Upload Step 4G Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4g-portfolio-upgrades-audit
+          if-no-files-found: error
+          path: |
+            artifacts/step4g_staggered_entry_grid.csv
+            artifacts/step4g_cashflow_rebal_grid.csv
+            artifacts/step4g_upgrades_scorecard.csv
+            artifacts/step4g_ml22_drought_audit.csv
+            artifacts/step4g_upgrades_chart.png
