@@ -47,12 +47,15 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Chart & CSV Artifacts
+          - name: Upload V4 Backtest & Trade Sheet
         uses: actions/upload-artifact@v4
         with:
-          name: step4a-v4-backtest-${{ inputs.start_date }}
+          name: step4a-v4-final-backtest
           path: |
-            artifacts/step4a_v4_backtest_chart.png
-            artifacts/step4a_v4_equity.csv
+            artifacts/step4a_v4_summary.csv
+            artifacts/step4a_v4_yearly.csv
             artifacts/step4a_v4_trades.csv
+            artifacts/step4a_v4_rebalances.csv
+            artifacts/step4a_v4_equity_curve.csv
+            artifacts/step4a_v4_chart.png
           retention-days: 30
