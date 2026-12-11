@@ -3,17 +3,15 @@ name: Step 4F - Exit Ideas Lab (5-Gate Validation)
 on:
   workflow_dispatch:
     inputs:
-      idea:
-        description: "Idea to test (all_batch1 runs 1, 4, 7, 9 independently)"
+      suite:
+        description: "all_remaining (13 remaining ideas) or all_ideas (all 17 testable)"
         required: true
         type: choice
-        default: "all_batch1"
+        default: "all_remaining"
         options:
-          - all_batch1
-          - idea1_breakeven
-          - idea4_atr_trail
-          - idea7_dma50_conf
-          - idea9_dead_money
+          - all_remaining
+          - all_ideas
+          - batch1_only
       hard_stop:
         description: "Hard stop from entry (default 0.085 = -8.5%)"
         required: true
@@ -52,10 +50,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install pandas numpy pyarrow matplotlib
 
-      - name: Run Step 4F Exit Ideas Lab
+      - name: Run Step 4F Complete Exit Ideas Lab
         run: |
           python scripts/step4f_exit_ideas_lab.py \
-            --idea "${{ github.event.inputs.idea }}" \
+            --suite "${{ github.event.inputs.suite }}" \
             --hard-stop "${{ github.event.inputs.hard_stop }}" \
             --stop-mode "${{ github.event.inputs.stop_mode }}" \
             --slippage "${{ github.event.inputs.slippage }}" \
@@ -64,9 +62,10 @@ jobs:
       - name: Upload Exit Lab Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: step4f-exit-lab-${{ github.event.inputs.idea }}
+          name: step4f-exit-lab-${{ github.event.inputs.suite }}
           if-no-files-found: error
           path: |
             artifacts/step4f_exit_ideas_grid.csv
             artifacts/step4f_exit_ideas_scorecard.csv
+            artifacts/step4f_gap_review_flags.csv
             artifacts/step4f_exit_ideas_chart.png
