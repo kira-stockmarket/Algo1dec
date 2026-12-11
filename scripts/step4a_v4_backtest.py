@@ -1,629 +1,826 @@
+"""
+Step 4A — Final Dual-Sleeve V4 Backtest (50% ML 22d + 50% Mom V4 ScoreFade 45%)
+with Annual 50/50 Self-Rebalancing & Complete Trade-by-Trade Ledger Export.
+
+Outputs:
+  - artifacts/step4a_v4_summary.csv
+  - artifacts/step4a_v4_yearly.csv
+  - artifacts/step4a_v4_trades.csv
+  - artifacts/step4a_v4_rebalances.csv
+  - artifacts/step4a_v4_equity_curve.csv
+  - artifacts/step4a_v4_chart.png
+"""
+
+from __future__ import annotations
+
 import argparse
-import json
-import time
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")  # Headless backend for GitHub Actions / servers
-import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-SIGNALS_PARQUET = Path("data/signals/daily_signals.parquet")
 RAW_STOCKS_DIR = Path("data/raw/stocks")
 BENCHMARK_PARQUET = Path("data/raw/nifty_benchmark.parquet")
-STEP3_CONFIG = Path("artifacts/step3_config.json")
-OUT_DIR = Path("artifacts")
+SIGNALS_PARQUET = Path("data/signals/daily_signals.parquet")
+ARTIFACTS_DIR = Path("artifacts")
+
+SLEEVE_ML = "ML 22d"
+SLEEVE_MOM = "Mom V4"
 
 
 def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df["date"] = pd.to_datetime(df["date"]).dt.normalize().astype("datetime64[ns]")
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
     return df
 
 
 def calc_buy_cost(notional: float, slippage: float) -> float:
-    """2026 NSE equity delivery buy costs (₹0 brokerage, 0.1% STT, 0.015% stamp, exch+SEBI+GST)."""
     stt = 0.0010 * notional
     stamp = 0.00015 * notional
-    exch_sebi = 0.0000317 * notional
+    exch_sebi = 0.000035 * notional
     gst = 0.18 * exch_sebi
     return stt + stamp + exch_sebi + gst + (slippage * notional)
 
 
-def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.34) -> float:
-    """2026 NSE equity delivery sell costs (₹0 brokerage, 0.1% STT, exch+SEBI+GST, DP charge)."""
+def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.93) -> float:
     stt = 0.0010 * notional
-    exch_sebi = 0.0000317 * notional
+    exch_sebi = 0.000035 * notional
     gst = 0.18 * exch_sebi
     return stt + exch_sebi + gst + (slippage * notional) + dp_charge
 
 
-def load_market_data(
-    symbols: list[str],
-    sector_map: dict[str, str],
-    min_date: pd.Timestamp,
-) -> tuple[
-    dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
-    dict[pd.Timestamp, pd.DataFrame],
-]:
-    """
-    Loads OHLCV once for all symbols and builds:
-      - ohlc_map[sym][dt] = (open, high, low, close, sma50)
-      - mom_by_date[dt]   = Mom V4 Quality Leaders ranked by risk-adjusted momentum
-    """
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]] = {}
-    mom_chunks: list[pd.DataFrame] = []
+def load_signals() -> tuple[pd.DataFrame, dict[str, str]]:
+    if not SIGNALS_PARQUET.exists():
+        raise FileNotFoundError(f"Missing {SIGNALS_PARQUET}")
+    sig = pd.read_parquet(SIGNALS_PARQUET)
+    cols_lower = {c.lower(): c for c in sig.columns}
 
-    for sym in symbols:
-        p = RAW_STOCKS_DIR / f"{sym}.parquet"
-        if not p.exists():
+    date_col = cols_lower["date"]
+    sym_col = cols_lower["symbol"]
+    p_col = next(cols_lower[k] for k in ("p_hit", "prob", "pred_prob", "probability") if k in cols_lower)
+    mae_col = next((cols_lower[k] for k in ("pred_mae", "mae", "expected_mae") if k in cols_lower), None)
+    ev_col = cols_lower.get("ev_score")
+    to_col = cols_lower.get("med_to_20_cr")
+    sec_col = cols_lower.get("sector")
+
+    keep = [date_col, sym_col, p_col]
+    rename = {date_col: "date", sym_col: "symbol", p_col: "p_hit"}
+    for col_val, target in ((mae_col, "pred_mae"), (ev_col, "ev_score"), (to_col, "med_to_20_cr"), (sec_col, "sector")):
+        if col_val:
+            keep.append(col_val)
+            rename[col_val] = target
+
+    sig = sig[keep].rename(columns=rename)
+    sig = normalize_dates(sig)
+    if "pred_mae" not in sig.columns:
+        sig["pred_mae"] = 0.0
+    if "ev_score" not in sig.columns:
+        sig["ev_score"] = sig["p_hit"]
+    if "med_to_20_cr" not in sig.columns:
+        sig["med_to_20_cr"] = 10.0
+    if "sector" not in sig.columns:
+        sig["sector"] = "Unknown"
+
+    sector_map = sig.drop_duplicates("symbol", keep="last").set_index("symbol")["sector"].to_dict()
+    sig = sig.sort_values(["date", "ev_score", "p_hit"], ascending=[True, False, False]).reset_index(drop=True)
+    return sig, sector_map
+
+
+def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str, np.ndarray]], pd.DataFrame, dict[str, str]]:
+    sig, sector_map = load_signals()
+
+    bench = pd.read_parquet(BENCHMARK_PARQUET)
+    b_cols = {c.lower(): c for c in bench.columns}
+    bench = bench[[b_cols["date"], b_cols["close"]]].rename(columns={b_cols["date"]: "date", b_cols["close"]: "close"})
+    bench = normalize_dates(bench).sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+    bench["sma50"] = bench["close"].rolling(50, min_periods=50).mean()
+    bench = bench[bench["date"] >= pd.Timestamp(start_date)].reset_index(drop=True)
+
+    date_index = pd.DatetimeIndex(bench["date"])
+    n_days = len(date_index)
+
+    stocks: dict[str, dict[str, np.ndarray]] = {}
+    for p in sorted(RAW_STOCKS_DIR.glob("*.parquet")):
+        sym = p.stem
+        try:
+            df = pd.read_parquet(p)
+        except Exception:
             continue
 
-        df = pd.read_parquet(p)
         cols_lower = {c.lower(): c for c in df.columns}
-        req = ["date", "open", "high", "low", "close"]
-        if any(k not in cols_lower for k in req):
+        if any(k not in cols_lower for k in ("date", "open", "high", "low", "close")):
             continue
 
-        rename_map = {cols_lower[k]: k for k in req}
+        rename_map = {cols_lower[k]: k for k in ("date", "open", "high", "low", "close")}
         has_vol = "volume" in cols_lower
         if has_vol:
             rename_map[cols_lower["volume"]] = "volume"
 
         df = df[list(rename_map.keys())].rename(columns=rename_map)
         df = normalize_dates(df).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-        if len(df) < 60:
+        if len(df) < 260:
             continue
 
-        high = df["high"].astype(float)
         close = df["close"].astype(float)
-
-        sma50 = close.rolling(50, min_periods=50).mean()
-        sma200 = close.rolling(200, min_periods=200).mean()
-        high252 = high.rolling(252, min_periods=200).max()
-        sessions = np.arange(1, len(df) + 1)
-
-        ret_63d = close.pct_change(63)
-        ret_126d = close.pct_change(126)
-        vol_6m = close.pct_change().rolling(126, min_periods=100).std() * np.sqrt(252.0)
-        mom_score = (0.5 * ret_126d + 0.5 * ret_63d) / (vol_6m + 0.05)
-
+        high = df["high"].astype(float)
+        df["sma50"] = close.rolling(50, min_periods=50).mean()
+        df["sma200"] = close.rolling(200, min_periods=200).mean()
+        df["high252"] = high.rolling(252, min_periods=200).max()
+        df["ret_63d"] = close.pct_change(63)
+        df["ret_126d"] = close.pct_change(126)
+        df["vol_6m"] = close.pct_change().rolling(126, min_periods=100).std() * np.sqrt(252.0)
         if has_vol:
-            vol = df["volume"].astype(float)
-            med_to_20_cr = (close * vol).rolling(20, min_periods=10).median() / 1e7
+            df["med_to_cr"] = (close * df["volume"].astype(float)).rolling(20, min_periods=10).median() / 1e7
         else:
-            med_to_20_cr = pd.Series(10.0, index=df.index)
+            df["med_to_cr"] = 10.0
 
-        df["sma50"] = sma50
-        df["mom_score"] = mom_score
-        df["is_leader"] = (
-            (sessions >= 250)
-            & (med_to_20_cr >= 10.0)
-            & (close > sma50)
-            & (close > sma200)
-            & (close >= 0.80 * high252)
-            & (ret_126d > 0.0)
-        ).fillna(False)
-
-        sub = df.loc[df["date"] >= min_date]
-        if sub.empty:
-            continue
-
-        ohlc_map[sym] = {
-            pd.Timestamp(r.date): (
-                float(r.open),
-                float(r.high),
-                float(r.low),
-                float(r.close),
-                float(r.sma50) if np.isfinite(r.sma50) else np.nan,
-            )
-            for r in sub.itertuples(index=False)
-            if np.isfinite(r.open) and r.open > 0 and np.isfinite(r.close) and r.close > 0
-        }
-
-        lead = sub.loc[
-            sub["is_leader"] & np.isfinite(sub["mom_score"]),
-            ["date", "mom_score"],
-        ].copy()
-        if not lead.empty:
-            lead["symbol"] = sym
-            lead["sector"] = sector_map.get(sym, "Unknown")
-            mom_chunks.append(lead)
-
-    if mom_chunks:
-        all_mom = pd.concat(mom_chunks, ignore_index=True)
-        mom_by_date = {
-            pd.Timestamp(dt): grp.sort_values("mom_score", ascending=False)[["symbol", "sector"]]
-            for dt, grp in all_mom.groupby("date")
-        }
-    else:
-        mom_by_date = {}
-
-    return ohlc_map, mom_by_date
-
-
-def step_sleeve_one_day(
-    dt: pd.Timestamp,
-    sleeve_name: str,  # "ML 22d" or "Mom V4"
-    cash: float,
-    open_positions: list[dict],
-    pending_orders: list[dict],
-    ohlc_map: dict[str, dict[pd.Timestamp, tuple[float, float, float, float, float]]],
-    nifty_above_50: set[pd.Timestamp],
-    candidates_df: pd.DataFrame | None,
-    max_positions: int,
-    max_per_sector: int = 2,
-    slippage_one_way: float = 0.0015,
-    dp_charge: float = 15.34,
-) -> tuple[float, list[dict], list[dict], list[dict], float, float]:
-    """
-    Advances one sleeve by a single trading day using locked V4 rules.
-    Returns: (cash, open_positions, pending_orders, closed_today, sleeve_nav, costs_today)
-    """
-    is_ml = sleeve_name == "ML 22d"
-    target_pct = 0.20 if is_ml else None
-    stop_pct = 0.08
-    horizon = 22 if is_ml else None
-
-    closed_today: list[dict] = []
-    costs_today = 0.0
-
-    # 1. Execute pending BUY orders at today's Open
-    for order in pending_orders:
-        sym = order["symbol"]
-        bar = ohlc_map.get(sym, {}).get(dt)
-        if bar is None:
-            continue
-
-        open_px = bar[0]
-        alloc_cash = min(float(order["alloc_cash"]), cash * 0.995)
-        if alloc_cash <= open_px * 1.01:
-            continue
-
-        qty = int(alloc_cash // (open_px * (1.0 + 0.0012 + slippage_one_way)))
-        if qty <= 0:
-            continue
-
-        notional = qty * open_px
-        buy_cost = calc_buy_cost(notional, slippage_one_way)
-        if notional + buy_cost > cash:
-            qty = int((cash * 0.995) // (open_px * (1.0 + 0.0012 + slippage_one_way)))
-            if qty <= 0:
-                continue
-            notional = qty * open_px
-            buy_cost = calc_buy_cost(notional, slippage_one_way)
-
-        cash -= notional + buy_cost
-        costs_today += buy_cost
-        open_positions.append(
-            {
-                "sleeve": sleeve_name,
-                "symbol": sym,
-                "sector": order.get("sector", "Unknown"),
-                "qty": qty,
-                "entry_date": dt.strftime("%Y-%m-%d"),
-                "entry_px": open_px,
-                "buy_cost": buy_cost,
-                "stop_px": open_px * (1.0 - stop_pct),
-                "target_px": open_px * (1.0 + target_pct) if target_pct is not None else None,
-                "days_held": 0,
-                "below_sma50_streak": 0,
-                "exit_next_open": False,
-                "last_close": open_px,
-            }
+        df["mom_score"] = (0.50 * df["ret_126d"] + 0.50 * df["ret_63d"]) / (df["vol_6m"] + 0.05)
+        df["qualified"] = (
+            (df["med_to_cr"] >= 10.0)
+            & (close > df["sma50"])
+            & (close > df["sma200"])
+            & (close >= 0.80 * df["high252"])
+            & (df["ret_126d"] > 0.0)
+            & np.isfinite(df["mom_score"])
         )
 
-    # 2. Evaluate open positions against today's OHLC
-    still_open: list[dict] = []
-    for pos in open_positions:
-        sym = pos["symbol"]
-        bar = ohlc_map.get(sym, {}).get(dt)
-        if bar is None:
-            still_open.append(pos)
+        df = df.set_index("date").reindex(date_index)
+        if np.isfinite(df["close"].to_numpy(dtype=float)).sum() < 60:
             continue
 
-        o, h, l, c, sma50 = bar
-        pos["days_held"] += 1
-        pos["last_close"] = c
-        stop_px = pos["stop_px"]
-        target_px = pos["target_px"]
+        stocks[sym] = {
+            "open": df["open"].to_numpy(dtype=float),
+            "high": df["high"].to_numpy(dtype=float),
+            "low": df["low"].to_numpy(dtype=float),
+            "close": df["close"].to_numpy(dtype=float),
+            "sma50": df["sma50"].to_numpy(dtype=float),
+            "mom_score": df["mom_score"].to_numpy(dtype=float),
+            "qualified": df["qualified"].fillna(False).to_numpy(dtype=bool),
+        }
 
-        exit_px = None
-        exit_reason = None
+    print(f"Loaded {len(stocks)} stocks across {n_days} trading days ({date_index[0].date()} -> {date_index[-1].date()}).")
+    return bench, stocks, sig, sector_map
 
-        if pos["exit_next_open"]:
-            exit_px, exit_reason = o, "sma50_v4_exit"
-        elif pos["days_held"] == 1:
-            if l <= stop_px:
-                exit_px, exit_reason = stop_px, "stop"
-            elif target_px is not None and h >= target_px:
-                exit_px, exit_reason = target_px, "target"
-        else:
-            if o <= stop_px:
-                exit_px, exit_reason = o, "stop_gap"
-            elif target_px is not None and o >= target_px:
-                exit_px, exit_reason = o, "target_gap"
-            elif l <= stop_px:
-                exit_px, exit_reason = stop_px, "stop"
-            elif target_px is not None and h >= target_px:
-                exit_px, exit_reason = target_px, "target"
 
-        if exit_px is None and horizon is not None and pos["days_held"] >= horizon:
-            exit_px, exit_reason = c, "time"
+def precompute_daily_rankings(n_days: int, stocks: dict[str, dict[str, np.ndarray]]) -> list[list[tuple[float, str]]]:
+    daily_ranked: list[list[tuple[float, str]]] = []
+    syms = list(stocks.keys())
+    for i in range(n_days):
+        day_list = [(float(stocks[sym]["mom_score"][i]), sym) for sym in syms if stocks[sym]["qualified"][i]]
+        day_list.sort(key=lambda x: x[0], reverse=True)
+        daily_ranked.append(day_list)
+    return daily_ranked
 
-        if exit_px is not None:
-            qty = pos["qty"]
-            sell_notional = qty * exit_px
-            sell_cost = calc_sell_cost(sell_notional, slippage_one_way, dp_charge)
-            cash += sell_notional - sell_cost
-            costs_today += sell_cost
 
-            gross_buy = qty * pos["entry_px"]
-            net_pnl = (sell_notional - sell_cost) - (gross_buy + pos["buy_cost"])
-            net_ret = net_pnl / (gross_buy + pos["buy_cost"]) if (gross_buy + pos["buy_cost"]) > 0 else 0.0
+def sleeve_open_equity(cash: float, positions: dict[str, dict], stocks: dict[str, dict[str, np.ndarray]], i: int) -> float:
+    eq = cash
+    for sym, pos in positions.items():
+        px = stocks[sym]["open"][i]
+        if not np.isfinite(px) or px <= 0:
+            px = stocks[sym]["close"][i - 1] if i > 0 else pos["entry_px"]
+        if not np.isfinite(px) or px <= 0:
+            px = pos["entry_px"]
+        eq += pos["qty"] * px
+    return eq
 
-            closed_today.append(
-                {
-                    "sleeve": sleeve_name,
-                    "symbol": sym,
-                    "sector": pos["sector"],
-                    "qty": qty,
-                    "entry_date": pos["entry_date"],
-                    "exit_date": dt.strftime("%Y-%m-%d"),
-                    "entry_px": round(pos["entry_px"], 2),
-                    "exit_px": round(exit_px, 2),
-                    "days_held": pos["days_held"],
-                    "exit_reason": exit_reason,
-                    "net_pnl": round(net_pnl, 2),
-                    "net_ret": round(net_ret, 5),
-                }
-            )
-        else:
-            if not is_ml and np.isfinite(sma50):
-                if c < sma50:
-                    pos["below_sma50_streak"] += 1
-                    if pos["below_sma50_streak"] >= 2 or c <= sma50 * 0.98:
-                        pos["exit_next_open"] = True
+
+def transfer_from_overweight(
+    over_sleeve: str,
+    over_cash: float,
+    over_pos: dict[str, dict],
+    under_cash: float,
+    amount_needed: float,
+    stocks: dict[str, dict[str, np.ndarray]],
+    sector_map: dict[str, str],
+    dates: pd.DatetimeIndex,
+    i: int,
+    slippage: float,
+    dp_charge: float,
+    trades_out: list[dict],
+) -> tuple[float, float, float, int]:
+    trimmed_cnt = 0
+    cash_move = min(over_cash, amount_needed)
+    over_cash -= cash_move
+    under_cash += cash_move
+    rem = amount_needed - cash_move
+    trimmed_proceeds = 0.0
+
+    if rem > 1000.0 and over_pos:
+        pos_vals: dict[str, tuple[float, float]] = {}
+        total_pos_val = 0.0
+        for sym, pos in over_pos.items():
+            px = stocks[sym]["open"][i]
+            if np.isfinite(px) and px > 0 and pos["qty"] > 0:
+                val = pos["qty"] * px
+                pos_vals[sym] = (px, val)
+                total_pos_val += val
+
+        if total_pos_val > 0:
+            trim_frac = min(1.0, rem / total_pos_val)
+            for sym in list(over_pos.keys()):
+                if sym not in pos_vals:
+                    continue
+                px, _ = pos_vals[sym]
+                pos = over_pos[sym]
+                sell_qty = min(pos["qty"], int(round(pos["qty"] * trim_frac)))
+                if sell_qty <= 0:
+                    continue
+
+                orig_qty = pos["qty"]
+                sell_notional = sell_qty * px
+                sell_cost = calc_sell_cost(sell_notional, slippage, dp_charge)
+                net_proceeds = max(0.0, sell_notional - sell_cost)
+                under_cash += net_proceeds
+                trimmed_proceeds += net_proceeds
+
+                alloc_buy_cost = pos["buy_cost"] * (sell_qty / orig_qty)
+                pos["buy_cost"] -= alloc_buy_cost
+                pos["qty"] -= sell_qty
+                trimmed_cnt += 1
+
+                entry_notional = sell_qty * pos["entry_px"]
+                cost_basis = entry_notional + alloc_buy_cost
+                gross_pnl = sell_notional - entry_notional
+                net_pnl = net_proceeds - cost_basis
+                trades_out.append(
+                    {
+                        "sleeve": over_sleeve,
+                        "symbol": sym,
+                        "sector": sector_map.get(sym, "Unknown"),
+                        "entry_date": str(dates[pos["entry_idx"]].date()),
+                        "exit_date": str(dates[i].date()),
+                        "hold_days": i - pos["entry_idx"],
+                        "qty": sell_qty,
+                        "entry_px": round(pos["entry_px"], 2),
+                        "exit_px": round(px, 2),
+                        "entry_score": round(pos.get("entry_score", np.nan), 4) if np.isfinite(pos.get("entry_score", np.nan)) else "",
+                        "gross_pnl": round(gross_pnl, 2),
+                        "total_cost": round(alloc_buy_cost + sell_cost, 2),
+                        "net_pnl": round(net_pnl, 2),
+                        "ret_net_pct": round((net_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0,
+                        "exit_reason": "ANNUAL_REBAL_TRIM",
+                    }
+                )
+                if pos["qty"] <= 0:
+                    del over_pos[sym]
+
+    return over_cash, under_cash, cash_move + trimmed_proceeds, trimmed_cnt
+
+
+def run_v4_backtest(
+    bench: pd.DataFrame,
+    stocks: dict[str, dict[str, np.ndarray]],
+    sig: pd.DataFrame,
+    sector_map: dict[str, str],
+    daily_ranked: list[list[tuple[float, str]]],
+    initial_capital: float = 500_000.0,
+    ml_max_slots: int = 6,
+    mom_max_slots: int = 10,
+    max_per_sector: int = 2,
+    p_hit_min: float = 0.22,
+    pred_mae_min: float = -0.095,
+    ml_min_turnover_cr: float = 5.0,
+    hard_stop_pct: float = 0.08,
+    ml_target_pct: float = 0.20,
+    ml_max_hold_days: int = 22,
+    mom_score_fade_ratio: float = 0.45,
+    mom_min_hold_days: int = 5,
+    rebal_drift_band: float = 0.05,
+    slippage: float = 0.0015,
+    dp_charge: float = 15.93,
+    cash_yield_pa: float = 0.06,
+) -> dict:
+    n_days = len(bench)
+    nifty_ok = (bench["close"] > bench["sma50"]).fillna(False).to_numpy(dtype=bool)
+    dates = pd.DatetimeIndex(bench["date"])
+    daily_cash_rate = (1.0 + cash_yield_pa) ** (1.0 / 252.0) - 1.0
+
+    sig_filt = sig[
+        (sig["p_hit"] >= p_hit_min)
+        & (sig["ev_score"] > 0.0)
+        & (sig["pred_mae"] >= pred_mae_min)
+        & (sig["med_to_20_cr"].fillna(0.0) >= ml_min_turnover_cr)
+    ].copy()
+    sig_by_date: dict[pd.Timestamp, list[tuple[str, float]]] = {}
+    for dt, grp in sig_filt.groupby("date"):
+        grp_s = grp.sort_values(["ev_score", "p_hit"], ascending=[False, False])
+        sig_by_date[pd.Timestamp(dt)] = list(zip(grp_s["symbol"].tolist(), grp_s["p_hit"].astype(float).tolist()))
+
+    ml_cash = initial_capital / 2.0
+    mom_cash = initial_capital / 2.0
+    ml_pos: dict[str, dict] = {}
+    mom_pos: dict[str, dict] = {}
+    ml_pending_buys: list[tuple[str, float]] = []
+    mom_pending_buys: list[tuple[str, float]] = []
+
+    trades: list[dict] = []
+    rebal_log: list[dict] = []
+
+    ml_nav = np.zeros(n_days, dtype=float)
+    mom_nav = np.zeros(n_days, dtype=float)
+    comb_nav = np.zeros(n_days, dtype=float)
+    cash_curve = np.zeros(n_days, dtype=float)
+    ml_wt_curve = np.zeros(n_days, dtype=float)
+
+    def close_position(sleeve: str, sym: str, pos: dict, fill_px: float, exit_idx: int, reason: str) -> float:
+        sell_notional = pos["qty"] * fill_px
+        sell_cost = calc_sell_cost(sell_notional, slippage, dp_charge)
+        net_proceeds = sell_notional - sell_cost
+
+        entry_notional = pos["qty"] * pos["entry_px"]
+        cost_basis = entry_notional + pos["buy_cost"]
+        gross_pnl = sell_notional - entry_notional
+        net_pnl = net_proceeds - cost_basis
+        trades.append(
+            {
+                "sleeve": sleeve,
+                "symbol": sym,
+                "sector": sector_map.get(sym, "Unknown"),
+                "entry_date": str(dates[pos["entry_idx"]].date()),
+                "exit_date": str(dates[exit_idx].date()),
+                "hold_days": exit_idx - pos["entry_idx"],
+                "qty": pos["qty"],
+                "entry_px": round(pos["entry_px"], 2),
+                "exit_px": round(fill_px, 2),
+                "entry_score": round(pos.get("entry_score", np.nan), 4) if np.isfinite(pos.get("entry_score", np.nan)) else "",
+                "gross_pnl": round(gross_pnl, 2),
+                "total_cost": round(pos["buy_cost"] + sell_cost, 2),
+                "net_pnl": round(net_pnl, 2),
+                "ret_net_pct": round((net_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0,
+                "exit_reason": reason,
+            }
+        )
+        return net_proceeds
+
+    for i in range(n_days):
+        if i > 0:
+            if ml_cash > 0:
+                ml_cash *= 1.0 + daily_cash_rate
+            if mom_cash > 0:
+                mom_cash *= 1.0 + daily_cash_rate
+
+        # 1A. Execute pending next-open EXITS first
+        for sleeve, pos_dict in ((SLEEVE_ML, ml_pos), (SLEEVE_MOM, mom_pos)):
+            for sym in list(pos_dict.keys()):
+                pos = pos_dict[sym]
+                if not pos["pending_exit"]:
+                    continue
+                o = stocks[sym]["open"][i]
+                if not np.isfinite(o) or o <= 0:
+                    continue
+                proceeds = close_position(sleeve, sym, pos, o, i, pos["exit_reason"])
+                if sleeve == SLEEVE_ML:
+                    ml_cash += proceeds
                 else:
-                    pos["below_sma50_streak"] = 0
-            still_open.append(pos)
+                    mom_cash += proceeds
+                del pos_dict[sym]
 
-    # 3. End-of-day sleeve NAV
-    mtm_equity = sum(p["qty"] * p["last_close"] for p in still_open)
-    sleeve_nav = cash + mtm_equity
+        # 1B. Annual 50/50 Self-Rebalance (1st trading day of each calendar year, >= 5% drift band)
+        if i > 0 and dates[i].year != dates[i - 1].year:
+            ml_eq_o = sleeve_open_equity(ml_cash, ml_pos, stocks, i)
+            mom_eq_o = sleeve_open_equity(mom_cash, mom_pos, stocks, i)
+            tot_eq_o = ml_eq_o + mom_eq_o
+            if tot_eq_o > 0:
+                ml_w = ml_eq_o / tot_eq_o
+                if abs(ml_w - 0.50) >= rebal_drift_band:
+                    target_eq = tot_eq_o / 2.0
+                    if ml_eq_o > target_eq:
+                        direction = f"{SLEEVE_ML} -> {SLEEVE_MOM}"
+                        ml_cash, mom_cash, moved, tr_c = transfer_from_overweight(
+                            SLEEVE_ML, ml_cash, ml_pos, mom_cash, ml_eq_o - target_eq,
+                            stocks, sector_map, dates, i, slippage, dp_charge, trades,
+                        )
+                    else:
+                        direction = f"{SLEEVE_MOM} -> {SLEEVE_ML}"
+                        mom_cash, ml_cash, moved, tr_c = transfer_from_overweight(
+                            SLEEVE_MOM, mom_cash, mom_pos, ml_cash, mom_eq_o - target_eq,
+                            stocks, sector_map, dates, i, slippage, dp_charge, trades,
+                        )
+                    rebal_log.append(
+                        {
+                            "date": str(dates[i].date()),
+                            "total_equity": round(tot_eq_o, 2),
+                            "ml_wt_before_pct": round(ml_w * 100.0, 2),
+                            "direction": direction,
+                            "amount_moved": round(moved, 2),
+                            "stock_trims": tr_c,
+                        }
+                    )
 
-    # 4. Queue next-morning BUY orders
-    next_pending: list[dict] = []
-    slots_free = max_positions - len(still_open)
-    can_buy = slots_free > 0 and (is_ml or dt in nifty_above_50)
-
-    if can_buy and candidates_df is not None and not candidates_df.empty:
-        held_symbols = {p["symbol"] for p in still_open}
-        sector_counts: dict[str, int] = {}
-        for p in still_open:
-            sec = p["sector"]
-            sector_counts[sec] = sector_counts.get(sec, 0) + 1
-
-        base_slot_cash = sleeve_nav / max_positions
-        avail_cash = cash
-
-        for row in candidates_df.itertuples(index=False):
-            if slots_free <= 0 or avail_cash < base_slot_cash * 0.25:
-                break
-            if row.symbol in held_symbols or sector_counts.get(row.sector, 0) >= max_per_sector:
-                continue
-            alloc = min(base_slot_cash, avail_cash)
-            next_pending.append(
-                {
-                    "sleeve": sleeve_name,
-                    "symbol": row.symbol,
-                    "sector": row.sector,
-                    "alloc_cash": alloc,
+        # 2A. Execute pending next-open BUYS — ML 22d
+        if ml_pending_buys:
+            ml_eq = sleeve_open_equity(ml_cash, ml_pos, stocks, i)
+            slot_budget = ml_eq / ml_max_slots
+            for sym, sc_val in ml_pending_buys:
+                if len(ml_pos) >= ml_max_slots or sym in ml_pos or sym not in stocks:
+                    continue
+                o = stocks[sym]["open"][i]
+                if not np.isfinite(o) or o <= 0:
+                    continue
+                alloc = min(slot_budget, ml_cash * 0.995)
+                qty = int(alloc // (o * (1.0 + 0.0012 + slippage)))
+                if qty <= 0:
+                    continue
+                notional = qty * o
+                buy_cost = calc_buy_cost(notional, slippage)
+                if notional + buy_cost > ml_cash:
+                    continue
+                ml_cash -= notional + buy_cost
+                ml_pos[sym] = {
+                    "qty": qty,
+                    "entry_px": o,
+                    "entry_idx": i,
+                    "buy_cost": buy_cost,
+                    "entry_score": sc_val,
+                    "stop_px": o * (1.0 - hard_stop_pct),
+                    "target_px": o * (1.0 + ml_target_pct),
+                    "pending_exit": False,
+                    "exit_reason": "",
                 }
-            )
-            held_symbols.add(row.symbol)
-            sector_counts[row.sector] = sector_counts.get(row.sector, 0) + 1
-            avail_cash -= alloc
-            slots_free -= 1
+            ml_pending_buys = []
 
-    return cash, still_open, next_pending, closed_today, sleeve_nav, costs_today
+        # 2B. Execute pending next-open BUYS — Mom V4
+        if mom_pending_buys:
+            mom_eq = sleeve_open_equity(mom_cash, mom_pos, stocks, i)
+            slot_budget = mom_eq / mom_max_slots
+            for sym, sc_val in mom_pending_buys:
+                if len(mom_pos) >= mom_max_slots or sym in mom_pos or sym not in stocks:
+                    continue
+                o = stocks[sym]["open"][i]
+                if not np.isfinite(o) or o <= 0:
+                    continue
+                alloc = min(slot_budget, mom_cash * 0.995)
+                qty = int(alloc // (o * (1.0 + 0.0012 + slippage)))
+                if qty <= 0:
+                    continue
+                notional = qty * o
+                buy_cost = calc_buy_cost(notional, slippage)
+                if notional + buy_cost > mom_cash:
+                    continue
+                mom_cash -= notional + buy_cost
+                mom_pos[sym] = {
+                    "qty": qty,
+                    "entry_px": o,
+                    "entry_idx": i,
+                    "buy_cost": buy_cost,
+                    "entry_score": sc_val,
+                    "stop_px": o * (1.0 - hard_stop_pct),
+                    "pending_exit": False,
+                    "exit_reason": "",
+                }
+            mom_pending_buys = []
 
+        # 3A. Intraday SL/Target & EOD Day-22 Exit — ML 22d
+        for sym in list(ml_pos.keys()):
+            pos = ml_pos[sym]
+            s = stocks[sym]
+            o, h, l, c = s["open"][i], s["high"][i], s["low"][i], s["close"][i]
+            if not np.isfinite(c):
+                continue
 
-def compute_metrics(series: pd.Series, dates: pd.Series) -> dict[str, float]:
-    s = series.astype(float).reset_index(drop=True)
-    d = pd.to_datetime(dates).reset_index(drop=True)
-    years = max((d.iloc[-1] - d.iloc[0]).days / 365.25, 1e-6)
-    tot_ret = (s.iloc[-1] / s.iloc[0]) - 1.0
-    cagr = (s.iloc[-1] / s.iloc[0]) ** (1.0 / years) - 1.0
-    rets = s.pct_change().fillna(0.0)
-    vol = float(rets.std() * np.sqrt(252.0))
-    sharpe = (float(rets.mean()) * 252.0) / vol if vol > 0 else 0.0
-    dd = (s / s.cummax()) - 1.0
-    max_dd = float(dd.min())
-    calmar = cagr / abs(max_dd) if max_dd < 0 else 0.0
+            if np.isfinite(l) and l <= pos["stop_px"]:
+                fill_px = min(o, pos["stop_px"]) if np.isfinite(o) else pos["stop_px"]
+                rsn = "STOP_GAP" if (np.isfinite(o) and o <= pos["stop_px"]) else "HARD_SL"
+                ml_cash += close_position(SLEEVE_ML, sym, pos, fill_px, i, rsn)
+                del ml_pos[sym]
+                continue
+
+            if np.isfinite(h) and h >= pos["target_px"]:
+                fill_px = max(o, pos["target_px"]) if np.isfinite(o) else pos["target_px"]
+                rsn = "TARGET_GAP" if (np.isfinite(o) and o >= pos["target_px"]) else "TARGET_20"
+                ml_cash += close_position(SLEEVE_ML, sym, pos, fill_px, i, rsn)
+                del ml_pos[sym]
+                continue
+
+            if (i - pos["entry_idx"]) >= ml_max_hold_days:
+                pos["pending_exit"] = True
+                pos["exit_reason"] = "TIME_22D"
+
+        # 3B. Intraday SL & EOD 50 DMA Exit — Mom V4
+        for sym in list(mom_pos.keys()):
+            pos = mom_pos[sym]
+            s = stocks[sym]
+            o, l, c = s["open"][i], s["low"][i], s["close"][i]
+            if not np.isfinite(c):
+                continue
+
+            if np.isfinite(l) and l <= pos["stop_px"]:
+                fill_px = min(o, pos["stop_px"]) if np.isfinite(o) else pos["stop_px"]
+                rsn = "STOP_GAP" if (np.isfinite(o) and o <= pos["stop_px"]) else "HARD_SL"
+                mom_cash += close_position(SLEEVE_MOM, sym, pos, fill_px, i, rsn)
+                del mom_pos[sym]
+                continue
+
+            ma_now = s["sma50"][i]
+            ma_prev = s["sma50"][i - 1] if i > 0 else np.nan
+            c_prev = s["close"][i - 1] if i > 0 else np.nan
+            if np.isfinite(ma_now):
+                below_2d = np.isfinite(ma_prev) and np.isfinite(c_prev) and (c < ma_now) and (c_prev < ma_prev)
+                deep_below = c < 0.98 * ma_now
+                if below_2d or deep_below:
+                    pos["pending_exit"] = True
+                    pos["exit_reason"] = "50DMA_EXIT"
+
+        # 4. EOD Relative ScoreFade 45% Exit — Mom V4 (after >= 5 trading days held)
+        ranked_today = daily_ranked[i]
+        top_repl_score = 0.0
+        for sc, cand_sym in ranked_today:
+            if cand_sym not in mom_pos:
+                top_repl_score = sc
+                break
+
+        for sym, pos in mom_pos.items():
+            if pos["pending_exit"] or (i - pos["entry_idx"]) < mom_min_hold_days:
+                continue
+            cur_score = stocks[sym]["mom_score"][i]
+            if (not np.isfinite(cur_score)) or (cur_score <= 0.0) or (
+                top_repl_score > 0.0 and cur_score < mom_score_fade_ratio * top_repl_score
+            ):
+                pos["pending_exit"] = True
+                pos["exit_reason"] = "SCORE_FADE_45"
+
+        # 5. Mark-to-market EOD NAV
+        ml_eod = ml_cash + sum(
+            pos["qty"] * (stocks[sym]["close"][i] if np.isfinite(stocks[sym]["close"][i]) else pos["entry_px"])
+            for sym, pos in ml_pos.items()
+        )
+        mom_eod = mom_cash + sum(
+            pos["qty"] * (stocks[sym]["close"][i] if np.isfinite(stocks[sym]["close"][i]) else pos["entry_px"])
+            for sym, pos in mom_pos.items()
+        )
+        ml_nav[i] = ml_eod
+        mom_nav[i] = mom_eod
+        comb_nav[i] = ml_eod + mom_eod
+        cash_curve[i] = ml_cash + mom_cash
+        ml_wt_curve[i] = (ml_eod / comb_nav[i]) if comb_nav[i] > 0 else 0.5
+
+        # 6. EOD Entry / Swap Replacement Scans (only when Nifty > 50 DMA)
+        if i == n_days - 1 or not nifty_ok[i]:
+            continue
+
+        ml_staying = {sym for sym, p in ml_pos.items() if not p["pending_exit"]}
+        ml_open = ml_max_slots - len(ml_staying)
+        if ml_open > 0:
+            sec_counts: dict[str, int] = {}
+            for sym in ml_staying:
+                sec = sector_map.get(sym, "Unknown")
+                if sec != "Unknown":
+                    sec_counts[sec] = sec_counts.get(sec, 0) + 1
+            chosen_ml: list[tuple[str, float]] = []
+            for sym, p_val in sig_by_date.get(dates[i], []):
+                if sym in ml_pos or sym not in stocks:
+                    continue
+                sec = sector_map.get(sym, "Unknown")
+                if sec != "Unknown" and sec_counts.get(sec, 0) >= max_per_sector:
+                    continue
+                chosen_ml.append((sym, p_val))
+                if sec != "Unknown":
+                    sec_counts[sec] = sec_counts.get(sec, 0) + 1
+                if len(chosen_ml) >= ml_open:
+                    break
+            ml_pending_buys = chosen_ml
+
+        mom_staying = {sym for sym, p in mom_pos.items() if not p["pending_exit"]}
+        mom_open = mom_max_slots - len(mom_staying)
+        if mom_open > 0:
+            sec_counts = {}
+            for sym in mom_staying:
+                sec = sector_map.get(sym, "Unknown")
+                if sec != "Unknown":
+                    sec_counts[sec] = sec_counts.get(sec, 0) + 1
+            chosen_mom: list[tuple[str, float]] = []
+            for sc_val, sym in ranked_today:
+                if sym in mom_pos:
+                    continue
+                sec = sector_map.get(sym, "Unknown")
+                if sec != "Unknown" and sec_counts.get(sec, 0) >= max_per_sector:
+                    continue
+                chosen_mom.append((sym, sc_val))
+                if sec != "Unknown":
+                    sec_counts[sec] = sec_counts.get(sec, 0) + 1
+                if len(chosen_mom) >= mom_open:
+                    break
+            mom_pending_buys = chosen_mom
+
+    eq_df = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "combined_nav": np.round(comb_nav, 2),
+            "ml_nav": np.round(ml_nav, 2),
+            "mom_nav": np.round(mom_nav, 2),
+            "total_cash": np.round(cash_curve, 2),
+            "ml_weight_pct": np.round(ml_wt_curve * 100.0, 2),
+        }
+    )
+
     return {
-        "final": float(s.iloc[-1]),
-        "total_ret": float(tot_ret),
-        "cagr": float(cagr),
-        "max_dd": max_dd,
-        "sharpe": sharpe,
-        "calmar": calmar,
+        "comb_nav": pd.Series(comb_nav, index=dates, name="V4_Dual_AnnualRebal"),
+        "ml_nav": pd.Series(ml_nav, index=dates, name=SLEEVE_ML),
+        "mom_nav": pd.Series(mom_nav, index=dates, name=SLEEVE_MOM),
+        "ml_weight": pd.Series(ml_wt_curve, index=dates, name="ML_Weight"),
+        "equity_df": eq_df,
+        "trades_df": pd.DataFrame(trades),
+        "rebal_df": pd.DataFrame(rebal_log),
     }
 
 
-def save_backtest_chart(
-    eq_df: pd.DataFrame,
-    oos_date: pd.Timestamp | None,
-    initial_capital: float,
-    out_path: Path,
-) -> None:
-    df = eq_df.copy()
-    df["date"] = pd.to_datetime(df["date"])
+def subperiod_cagr(nav: pd.Series, start: str) -> float:
+    sub = nav[nav.index >= pd.Timestamp(start)]
+    if len(sub) < 20:
+        return np.nan
+    yrs = max((sub.index[-1] - sub.index[0]).days / 365.25, 1e-6)
+    return round(((sub.iloc[-1] / sub.iloc[0]) ** (1.0 / yrs) - 1.0) * 100.0, 2)
 
-    comb_norm = df["nav"]
-    ml_norm = df["ml_nav"] * (initial_capital / df["ml_nav"].iloc[0])
-    mom_norm = df["mom_nav"] * (initial_capital / df["mom_nav"].iloc[0])
-    nifty_norm = df["nifty_nav"]
 
-    comb_dd = ((df["nav"] / df["nav"].cummax()) - 1.0) * 100.0
-    nifty_dd = ((nifty_norm / nifty_norm.cummax()) - 1.0) * 100.0
+def subperiod_maxdd(nav: pd.Series, start: str) -> float:
+    sub = nav[nav.index >= pd.Timestamp(start)]
+    if len(sub) < 20:
+        return np.nan
+    return round(float((sub / sub.cummax() - 1.0).min()) * 100.0, 2)
 
-    df_idx = df.set_index("date")
-    yr_v4 = df_idx["nav"].resample("YE").last().pct_change()
-    yr_nf = df_idx["nifty_nav"].resample("YE").last().pct_change()
-    first_yr = yr_v4.index[0]
-    yr_v4.loc[first_yr] = (df_idx["nav"].resample("YE").last().iloc[0] / initial_capital) - 1.0
-    yr_nf.loc[first_yr] = (df_idx["nifty_nav"].resample("YE").last().iloc[0] / initial_capital) - 1.0
-    years_lbl = [str(d.year) for d in yr_v4.index]
 
-    m_comb = compute_metrics(df["nav"], df["date"])
-    m_ml = compute_metrics(df["ml_nav"], df["date"])
-    m_mom = compute_metrics(df["mom_nav"], df["date"])
-    m_nf = compute_metrics(df["nifty_nav"], df["date"])
+def summarize_nav(name: str, nav: pd.Series, trades_df: pd.DataFrame | None = None) -> dict:
+    years = max((nav.index[-1] - nav.index[0]).days / 365.25, 1e-6)
+    cagr = (nav.iloc[-1] / nav.iloc[0]) ** (1.0 / years) - 1.0
+    rets = nav.pct_change().fillna(0.0)
+    vol = float(rets.std() * np.sqrt(252.0))
+    sharpe = (float(rets.mean()) * 252.0) / vol if vol > 0 else 0.0
+    dd = nav / nav.cummax() - 1.0
+    max_dd = float(dd.min())
+    calmar = cagr / abs(max_dd) if max_dd < 0 else 0.0
 
+    n_trades = 0
+    win_rate = np.nan
+    avg_win = np.nan
+    avg_loss = np.nan
+    avg_hold = np.nan
+    if trades_df is not None and not trades_df.empty:
+        tr = trades_df[trades_df["exit_reason"] != "ANNUAL_REBAL_TRIM"]
+        n_trades = len(tr)
+        if n_trades > 0:
+            wins = tr[tr["net_pnl"] > 0]["ret_net_pct"]
+            losses = tr[tr["net_pnl"] <= 0]["ret_net_pct"]
+            win_rate = round(len(wins) / n_trades * 100.0, 1)
+            avg_win = round(float(wins.mean()), 2) if len(wins) else 0.0
+            avg_loss = round(float(losses.mean()), 2) if len(losses) else 0.0
+            avg_hold = round(float(tr["hold_days"].mean()), 1)
+
+    return {
+        "portfolio": name,
+        "start_lakhs": round(float(nav.iloc[0]) / 1e5, 2),
+        "final_lakhs": round(float(nav.iloc[-1]) / 1e5, 2),
+        "cagr_pct": round(cagr * 100.0, 2),
+        "max_dd_pct": round(max_dd * 100.0, 2),
+        "sharpe": round(sharpe, 2),
+        "calmar": round(calmar, 2),
+        "oos_cagr_25_26": subperiod_cagr(nav, "2025-04-01"),
+        "oos_dd_25_26": subperiod_maxdd(nav, "2025-04-01"),
+        "trades": n_trades if trades_df is not None else "",
+        "win_rate_pct": win_rate if trades_df is not None else "",
+        "avg_win_pct": avg_win if trades_df is not None else "",
+        "avg_loss_pct": avg_loss if trades_df is not None else "",
+        "avg_hold_days": avg_hold if trades_df is not None else "",
+    }
+
+
+def calendar_returns_table(series_map: dict[str, pd.Series]) -> pd.DataFrame:
+    df = pd.DataFrame(series_map)
+    rows = []
+    for yr in sorted(df.index.year.unique()):
+        sub = df[df.index.year == yr]
+        prev = df[df.index.year < yr]
+        row = {"year": yr}
+        for col in df.columns:
+            start_val = prev[col].iloc[-1] if len(prev) > 0 else sub[col].iloc[0]
+            end_val = sub[col].iloc[-1]
+            row[col] = round((end_val / start_val - 1.0) * 100.0, 1)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def plot_v4_chart(res: dict, nifty_nav: pd.Series, yearly_df: pd.DataFrame, out_path: Path) -> None:
     plt.style.use("dark_background")
-    fig, axes = plt.subplots(
-        3,
-        1,
-        figsize=(14, 11),
-        gridspec_kw={"height_ratios": [2.4, 1.1, 1.1]},
-    )
-    fig.patch.set_facecolor("#0d1117")
-    for ax in axes:
-        ax.set_facecolor("#161b22")
-        ax.grid(color="#30363d", linestyle="--", linewidth=0.6, alpha=0.7)
-        for spine in ax.spines.values():
-            spine.set_color("#30363d")
+    fig, axes = plt.subplots(4, 1, figsize=(14, 14), gridspec_kw={"height_ratios": [2.2, 1.0, 0.9, 1.1]})
 
-    # Panel 1: Equity Curves (Log Scale)
+    comb = res["comb_nav"]
+    dd_comb = (comb / comb.cummax() - 1.0) * 100.0
+    dd_nif = (nifty_nav / nifty_nav.cummax() - 1.0) * 100.0
+
     ax1 = axes[0]
-    ax1.plot(df["date"], comb_norm / 1e5, color="#00e676", lw=2.4, label=f"V4 Combined ({m_comb['cagr']:.1%} CAGR | MaxDD {m_comb['max_dd']:.1%})")
-    ax1.plot(df["date"], ml_norm / 1e5, color="#40c4ff", lw=1.4, alpha=0.85, label=f"ML 22d Sleeve ({m_ml['cagr']:.1%} CAGR)")
-    ax1.plot(df["date"], mom_norm / 1e5, color="#ffab40", lw=1.4, alpha=0.85, label=f"Mom V4 Sleeve ({m_mom['cagr']:.1%} CAGR)")
-    ax1.plot(df["date"], nifty_norm / 1e5, color="#9e9e9e", lw=1.5, ls="--", label=f"Nifty 50 ({m_nf['cagr']:.1%} CAGR)")
-
-    if oos_date is not None and df["date"].iloc[0] < oos_date < df["date"].iloc[-1]:
-        ax1.axvline(oos_date, color="#ff5252", ls=":", lw=1.5, alpha=0.9)
-        ax1.axvspan(oos_date, df["date"].iloc[-1], color="#ff5252", alpha=0.07, label="OOS Holdout Window")
-
+    ax1.plot(comb.index, comb / 1e5, label=f"V4 Dual (50/50 Annual Rebal) -> ₹{comb.iloc[-1]/1e5:.1f}L", color="#00e676", linewidth=2.4)
+    ax1.plot(nifty_nav.index, nifty_nav / 1e5, label=f"Nifty 50 -> ₹{nifty_nav.iloc[-1]/1e5:.1f}L", color="#888888", linestyle="--", linewidth=1.3)
+    if not res["rebal_df"].empty:
+        for d_str in res["rebal_df"]["date"]:
+            ax1.axvline(pd.Timestamp(d_str), color="#ffd54f", linestyle=":", linewidth=0.9, alpha=0.65)
+    ax1.axvspan(pd.Timestamp("2025-04-01"), comb.index[-1], color="#ff5252", alpha=0.08, label="OOS Holdout (Apr 2025+)")
     ax1.set_yscale("log")
-    ax1.set_title(
-        f"V4 Dual-Sleeve Backtest (ML 22d + Mom V4) | ₹{initial_capital/1e5:.1f}L -> ₹{m_comb['final']/1e5:.2f}L | Sharpe {m_comb['sharpe']:.2f}",
-        fontsize=13,
-        fontweight="bold",
-        color="#f0f6fc",
-        pad=10,
-    )
-    ax1.set_ylabel("Portfolio Value (₹ Lakhs, Log)", color="#c9d1d9")
-    ax1.legend(loc="upper left", frameon=True, facecolor="#0d1117", edgecolor="#30363d", fontsize=9.5)
-    ax1.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+    ax1.set_ylabel("Portfolio Value (₹ Lakhs, Log)")
+    ax1.set_title("Dual-Sleeve V4 Final (50% ML 22d + 50% Mom V4 ScoreFade 45% | Annual 50/50 Rebalance)")
+    ax1.grid(alpha=0.2)
+    ax1.legend(loc="upper left", fontsize=9)
 
-    # Panel 2: Underwater Drawdown
     ax2 = axes[1]
-    ax2.fill_between(df["date"], comb_dd, 0, color="#ff5252", alpha=0.35, label=f"V4 Combined DD (Max {m_comb['max_dd']:.1%})")
-    ax2.plot(df["date"], comb_dd, color="#ff5252", lw=1.2)
-    ax2.plot(df["date"], nifty_dd, color="#9e9e9e", lw=1.1, ls="--", label=f"Nifty 50 DD (Max {m_nf['max_dd']:.1%})")
-    if oos_date is not None and df["date"].iloc[0] < oos_date < df["date"].iloc[-1]:
-        ax2.axvline(oos_date, color="#ff5252", ls=":", lw=1.3, alpha=0.9)
-    ax2.set_ylabel("Drawdown (%)", color="#c9d1d9")
-    ax2.legend(loc="lower left", frameon=True, facecolor="#0d1117", edgecolor="#30363d", fontsize=9)
-    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+    ax2.fill_between(dd_comb.index, dd_comb, 0, color="#00e676", alpha=0.22)
+    ax2.plot(dd_comb.index, dd_comb, label=f"V4 Dual DD (Max {dd_comb.min():.1f}%)", color="#00e676", linewidth=1.6)
+    ax2.plot(dd_nif.index, dd_nif, label=f"Nifty 50 DD (Max {dd_nif.min():.1f}%)", color="#888888", linestyle="--", linewidth=1.0)
+    ax2.set_ylabel("Drawdown (%)")
+    ax2.grid(alpha=0.2)
+    ax2.legend(loc="lower left", fontsize=8.5)
 
-    # Panel 3: Calendar Year Returns
     ax3 = axes[2]
-    x = np.arange(len(years_lbl))
-    w = 0.36
-    b1 = ax3.bar(x - w / 2, yr_v4.values * 100.0, width=w, color="#00e676", label="V4 Combined (%)")
-    b2 = ax3.bar(x + w / 2, yr_nf.values * 100.0, width=w, color="#78909c", label="Nifty 50 (%)")
-    ax3.axhline(0, color="#8b949e", lw=0.8)
-    ax3.set_xticks(x)
-    ax3.set_xticklabels(years_lbl, color="#c9d1d9")
-    ax3.set_ylabel("Calendar Return (%)", color="#c9d1d9")
-    ax3.legend(loc="upper right", frameon=True, facecolor="#0d1117", edgecolor="#30363d", fontsize=9)
+    wt = res["ml_weight"] * 100.0
+    ax3.plot(wt.index, wt, color="#29b6f6", linewidth=1.5, label="ML 22d Weight (%)")
+    ax3.axhline(50.0, color="#ffffff", linestyle=":", linewidth=1.0, alpha=0.6)
+    ax3.axhspan(45.0, 55.0, color="#ffd54f", alpha=0.08, label="45%–55% Drift Band")
+    ax3.set_ylabel("ML Wt (%)")
+    ax3.set_ylim(25, 75)
+    ax3.grid(alpha=0.2)
+    ax3.legend(loc="upper left", ncol=2, fontsize=8.5)
 
-    for bar in b1:
-        h = bar.get_height()
-        ax3.text(bar.get_x() + bar.get_width() / 2, h + (1.5 if h >= 0 else -4.5), f"{h:+.1f}%", ha="center", va="bottom", fontsize=8.5, color="#00e676")
-    for bar in b2:
-        h = bar.get_height()
-        ax3.text(bar.get_x() + bar.get_width() / 2, h + (1.5 if h >= 0 else -4.5), f"{h:+.1f}%", ha="center", va="bottom", fontsize=8.5, color="#b0bec5")
+    ax4 = axes[3]
+    x = np.arange(len(yearly_df))
+    w = 0.35
+    ax4.bar(x - w / 2, yearly_df["V4_Dual_AnnualRebal"], width=w, label="V4 Dual (Annual Rebal)", color="#00e676")
+    ax4.bar(x + w / 2, yearly_df["Nifty_50"], width=w, label="Nifty 50", color="#757575")
+    ax4.axhline(0, color="#ffffff", linewidth=0.8, alpha=0.5)
+    ax4.set_xticks(x)
+    ax4.set_xticklabels(yearly_df["year"].astype(str), fontsize=9)
+    ax4.set_ylabel("Return (%)")
+    ax4.grid(axis="y", alpha=0.2)
+    ax4.legend(loc="upper left", ncol=2, fontsize=8.5)
 
     plt.tight_layout()
-    fig.savefig(out_path, dpi=160, facecolor=fig.get_facecolor())
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
     plt.close(fig)
 
 
 def main() -> None:
-    t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 4A: V4 Dual-Sleeve (ML 22d + Mom V4) Backtest with Chart.")
-    parser.add_argument("--start-date", default="2021-07-01")
-    parser.add_argument("--oos-date", default="2025-04-27", help="Marks OOS holdout start on chart & prints OOS slice")
-    parser.add_argument("--capital", type=float, default=500_000.0)
-    parser.add_argument("--ml-slots", type=int, default=6)
-    parser.add_argument("--mom-slots", type=int, default=10)
-    parser.add_argument("--max-per-sector", type=int, default=2)
-    parser.add_argument("--slippage-bps", type=float, default=15.0)
-    parser.add_argument("--dp-charge", type=float, default=15.34)
+    parser = argparse.ArgumentParser(description="Step 4A: Final Dual-Sleeve V4 Backtest w/ Annual Rebalance & Trade Sheet.")
+    parser.add_argument("--start-date", default="2020-01-01", help="Backtest start date (YYYY-MM-DD)")
+    parser.add_argument("--capital", type=float, default=500_000.0, help="Initial capital in INR (split 50/50)")
+    parser.add_argument("--cash-yield", type=float, default=0.06, help="Annual liquid ETF yield on idle cash")
+    parser.add_argument("--slippage", type=float, default=0.0015, help="One-way slippage fraction (default 0.0015 = 15 bps)")
     args = parser.parse_args()
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    cfg = json.loads(STEP3_CONFIG.read_text()) if STEP3_CONFIG.exists() else {}
-    prob_thresh = float(cfg.get("selected_threshold", 0.22))
-    max_mae = float(cfg.get("max_mae_limit", -0.095))
-    min_to_ml = float(cfg.get("min_turnover_cr", 5.0))
-    slip = args.slippage_bps / 10_000.0
-
-    bench_df = normalize_dates(pd.read_parquet(BENCHMARK_PARQUET)).sort_values("date").reset_index(drop=True)
-    bench_df["sma50"] = bench_df["close"].rolling(50, min_periods=50).mean()
-    nifty_above_50 = {
-        pd.Timestamp(d) for d in bench_df.loc[bench_df["close"] > bench_df["sma50"], "date"]
-    }
-
-    start_dt = pd.Timestamp(args.start_date)
-    oos_dt = pd.Timestamp(args.oos_date) if args.oos_date else None
-    bench_sub = bench_df.loc[bench_df["date"] >= start_dt].copy().reset_index(drop=True)
-    market_dates = [pd.Timestamp(d) for d in bench_sub["date"]]
-    nifty_close_map = dict(zip(market_dates, bench_sub["close"].astype(float)))
-
-    signals_df = normalize_dates(pd.read_parquet(SIGNALS_PARQUET))
-    ml_filtered = signals_df[
-        (signals_df["p_hit"] >= prob_thresh)
-        & (signals_df["ev_score"] > 0.0)
-        & (signals_df["pred_mae"] >= max_mae)
-        & (signals_df["med_to_20_cr"].fillna(0.0) >= min_to_ml)
-    ]
-    ml_by_date = {
-        pd.Timestamp(dt): grp.sort_values("ev_score", ascending=False)[["symbol", "sector"]]
-        for dt, grp in ml_filtered.groupby("date")
-    }
-
-    sector_map = (
-        signals_df.drop_duplicates("symbol", keep="last")
-        .set_index("symbol")["sector"]
-        .to_dict()
+    bench, stocks, sig, sector_map = load_market_data(args.start_date)
+    daily_ranked = precompute_daily_rankings(len(bench), stocks)
+    nifty_nav = pd.Series(
+        (bench["close"].to_numpy() / bench["close"].iloc[0]) * args.capital,
+        index=pd.DatetimeIndex(bench["date"]),
+        name="Nifty_50",
     )
-    symbols = sorted(signals_df["symbol"].unique())
 
-    print(f"Loading OHLCV for {len(symbols)} symbols from {start_dt.date()}...", flush=True)
-    ohlc_map, mom_by_date = load_market_data(symbols, sector_map, start_dt)
+    res = run_v4_backtest(
+        bench=bench,
+        stocks=stocks,
+        sig=sig,
+        sector_map=sector_map,
+        daily_ranked=daily_ranked,
+        initial_capital=args.capital,
+        cash_yield_pa=args.cash_yield,
+        slippage=args.slippage,
+    )
 
-    cash_ml = args.capital * 0.50
-    cash_mom = args.capital * 0.50
-    ml_pos: list[dict] = []
-    mom_pos: list[dict] = []
-    ml_pend: list[dict] = []
-    mom_pend: list[dict] = []
+    trades_df = res["trades_df"]
+    ml_tr = trades_df[trades_df["sleeve"] == SLEEVE_ML] if not trades_df.empty else trades_df
+    mom_tr = trades_df[trades_df["sleeve"] == SLEEVE_MOM] if not trades_df.empty else trades_df
 
-    all_trades: list[dict] = []
-    eq_rows: list[dict] = []
-    peak_nav = args.capital
-    cum_costs = 0.0
-    nifty_start_px = nifty_close_map[market_dates[0]]
+    summary_df = pd.DataFrame(
+        [
+            summarize_nav("V4_Dual_AnnualRebal", res["comb_nav"], trades_df),
+            summarize_nav("ML_22d (Sleeve A)", res["ml_nav"], ml_tr),
+            summarize_nav("Mom_V4_SF45 (Sleeve B)", res["mom_nav"], mom_tr),
+            summarize_nav("Nifty_50", nifty_nav, None),
+        ]
+    )
+    yearly_df = calendar_returns_table({"V4_Dual_AnnualRebal": res["comb_nav"], "Nifty_50": nifty_nav})
 
-    for dt in market_dates:
-        cash_ml, ml_pos, ml_pend, ml_closed, ml_nav, ml_cost = step_sleeve_one_day(
-            dt=dt,
-            sleeve_name="ML 22d",
-            cash=cash_ml,
-            open_positions=ml_pos,
-            pending_orders=ml_pend,
-            ohlc_map=ohlc_map,
-            nifty_above_50=nifty_above_50,
-            candidates_df=ml_by_date.get(dt),
-            max_positions=args.ml_slots,
-            max_per_sector=args.max_per_sector,
-            slippage_one_way=slip,
-            dp_charge=args.dp_charge,
-        )
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_summary = ARTIFACTS_DIR / "step4a_v4_summary.csv"
+    out_yearly = ARTIFACTS_DIR / "step4a_v4_yearly.csv"
+    out_trades = ARTIFACTS_DIR / "step4a_v4_trades.csv"
+    out_rebal = ARTIFACTS_DIR / "step4a_v4_rebalances.csv"
+    out_eq = ARTIFACTS_DIR / "step4a_v4_equity_curve.csv"
+    out_png = ARTIFACTS_DIR / "step4a_v4_chart.png"
 
-        cash_mom, mom_pos, mom_pend, mom_closed, mom_nav, mom_cost = step_sleeve_one_day(
-            dt=dt,
-            sleeve_name="Mom V4",
-            cash=cash_mom,
-            open_positions=mom_pos,
-            pending_orders=mom_pend,
-            ohlc_map=ohlc_map,
-            nifty_above_50=nifty_above_50,
-            candidates_df=mom_by_date.get(dt),
-            max_positions=args.mom_slots,
-            max_per_sector=args.max_per_sector,
-            slippage_one_way=slip,
-            dp_charge=args.dp_charge,
-        )
+    summary_df.to_csv(out_summary, index=False)
+    yearly_df.to_csv(out_yearly, index=False)
+    trades_df.to_csv(out_trades, index=False)
+    res["rebal_df"].to_csv(out_rebal, index=False)
+    res["equity_df"].to_csv(out_eq, index=False)
+    plot_v4_chart(res, nifty_nav, yearly_df, out_png)
 
-        all_trades.extend(ml_closed)
-        all_trades.extend(mom_closed)
-        cum_costs += ml_cost + mom_cost
-
-        total_nav = ml_nav + mom_nav
-        total_cash = cash_ml + cash_mom
-        peak_nav = max(peak_nav, total_nav)
-        dd = (total_nav / peak_nav) - 1.0 if peak_nav > 0 else 0.0
-        nifty_nav = args.capital * (nifty_close_map[dt] / nifty_start_px)
-
-        eq_rows.append(
-            {
-                "date": dt.strftime("%Y-%m-%d"),
-                "nav": round(total_nav, 2),
-                "ml_nav": round(ml_nav, 2),
-                "mom_nav": round(mom_nav, 2),
-                "nifty_nav": round(nifty_nav, 2),
-                "cash": round(total_cash, 2),
-                "open_ml": len(ml_pos),
-                "open_mom": len(mom_pos),
-                "drawdown": round(dd, 5),
-                "cum_costs": round(cum_costs, 2),
-            }
-        )
-
-    eq_df = pd.DataFrame(eq_rows)
-    tr_df = pd.DataFrame(all_trades)
-
-    eq_path = OUT_DIR / "step4a_v4_equity.csv"
-    tr_path = OUT_DIR / "step4a_v4_trades.csv"
-    chart_path = OUT_DIR / "step4a_v4_backtest_chart.png"
-
-    eq_df.to_csv(eq_path, index=False)
-    tr_df.to_csv(tr_path, index=False)
-    save_backtest_chart(eq_df, oos_dt, args.capital, chart_path)
-
-    m_comb = compute_metrics(eq_df["nav"], eq_df["date"])
-    m_ml = compute_metrics(eq_df["ml_nav"], eq_df["date"])
-    m_mom = compute_metrics(eq_df["mom_nav"], eq_df["date"])
-    m_nf = compute_metrics(eq_df["nifty_nav"], eq_df["date"])
-
-    print("\n================ STEP 4A: V4 DUAL-SLEEVE BACKTEST ================")
-    print(f"Period          : {eq_df['date'].iloc[0]} to {eq_df['date'].iloc[-1]}")
-    print(f"Initial Capital : ₹{args.capital:,.0f} (50% ML 22d / 50% Mom V4)")
-    print(f"V4 Combined     : ₹{m_comb['final']:,.0f} | CAGR {m_comb['cagr']:.1%} | MaxDD {m_comb['max_dd']:.1%} | Sharpe {m_comb['sharpe']:.2f} | Calmar {m_comb['calmar']:.2f}")
-    print(f"  - ML 22d      : ₹{m_ml['final']:,.0f} | CAGR {m_ml['cagr']:.1%} | MaxDD {m_ml['max_dd']:.1%} | Sharpe {m_ml['sharpe']:.2f}")
-    print(f"  - Mom V4      : ₹{m_mom['final']:,.0f} | CAGR {m_mom['cagr']:.1%} | MaxDD {m_mom['max_dd']:.1%} | Sharpe {m_mom['sharpe']:.2f}")
-    print(f"Nifty 50 Bench  : ₹{m_nf['final']:,.0f} | CAGR {m_nf['cagr']:.1%} | MaxDD {m_nf['max_dd']:.1%} | Sharpe {m_nf['sharpe']:.2f}")
-    print(f"Total Costs     : ₹{cum_costs:,.0f}")
-
-    if not tr_df.empty:
-        for lbl, grp in [("All Trades", tr_df), ("ML 22d", tr_df[tr_df["sleeve"] == "ML 22d"]), ("Mom V4", tr_df[tr_df["sleeve"] == "Mom V4"])]:
-            if grp.empty:
-                continue
-            wins = grp[grp["net_pnl"] > 0]
-            losses = grp[grp["net_pnl"] <= 0]
-            wr = len(wins) / len(grp)
-            pf = wins["net_pnl"].sum() / abs(losses["net_pnl"].sum()) if losses["net_pnl"].sum() < 0 else np.inf
-            print(f"{lbl:15s} : {len(grp):4d} trades | WR {wr:.1%} | PF {pf:.2f} | Avg {grp['net_ret'].mean():+.2%} | Hold {grp['days_held'].mean():.1f}d")
-
-    if oos_dt is not None:
-        oos_eq = eq_df[pd.to_datetime(eq_df["date"]) >= oos_dt]
-        if len(oos_eq) > 5:
-            mo_c = compute_metrics(oos_eq["nav"], oos_eq["date"])
-            mo_n = compute_metrics(oos_eq["nifty_nav"], oos_eq["date"])
-            print(f"\n--- OOS Holdout ({oos_eq['date'].iloc[0]} to {oos_eq['date'].iloc[-1]}) ---")
-            print(f"V4 Combined OOS : CAGR {mo_c['cagr']:.1%} | MaxDD {mo_c['max_dd']:.1%} | Sharpe {mo_c['sharpe']:.2f} (Nifty: {mo_n['cagr']:.1%})")
-
-    print(f"\nSaved CSVs & Chart -> {chart_path} in {time.time() - t0:.1f}s.")
-    print("==================================================================\n")
+    print("\n=== STEP 4A: FINAL DUAL-SLEEVE V4 (ANNUAL REBALANCE) SUMMARY ===")
+    print(summary_df.to_string(index=False))
+    print("\n=== CALENDAR YEAR RETURNS (%) ===")
+    print(yearly_df.to_string(index=False))
+    if not res["rebal_df"].empty:
+        print("\n=== ANNUAL REBALANCE EVENTS ===")
+        print(res["rebal_df"].to_string(index=False))
+    print(f"\nExported {len(trades_df)} trade rows to {out_trades}")
+    print(f"Saved: {out_summary}, {out_yearly}, {out_trades}, {out_rebal}, {out_eq}, {out_png}")
 
 
 if __name__ == "__main__":
