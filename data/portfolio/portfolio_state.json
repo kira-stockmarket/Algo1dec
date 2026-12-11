@@ -3,10 +3,10 @@
   "initial_capital": 100000.0,
   "initial_capital_ml": 50000.0,
   "initial_capital_mom": 50000.0,
-  "cash": 57983.73,
+  "cash": 62074.79,
   "cash_ml": 50000.0,
-  "cash_mom": 7983.73,
-  "last_processed_date": "2026-12-10",
+  "cash_mom": 12074.79,
+  "last_processed_date": "2026-12-11",
   "nifty_above_50": true,
   "open_positions": [
     {
@@ -20,12 +20,13 @@
       "buy_cost": 12.69,
       "stop_px": 394.45,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 469.55,
-      "last_sma50": 360.03,
+      "days_held": 6,
+      "last_close": 467.35,
+      "last_sma50": 364.1,
       "score": 2.59,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 2.48
     },
     {
       "sleeve": "Mom V4",
@@ -38,12 +39,13 @@
       "buy_cost": 13.36,
       "stop_px": 268.55,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 288.95,
-      "last_sma50": 247.3,
+      "days_held": 6,
+      "last_close": 286.55,
+      "last_sma50": 248.51,
       "score": 1.5,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 1.42
     },
     {
       "sleeve": "Mom V4",
@@ -56,12 +58,13 @@
       "buy_cost": 6.86,
       "stop_px": 2346.0,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 2748.5,
-      "last_sma50": 2277.06,
+      "days_held": 6,
+      "last_close": 2735.1,
+      "last_sma50": 2291.4,
       "score": 1.49,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 1.75
     },
     {
       "sleeve": "Mom V4",
@@ -74,30 +77,13 @@
       "buy_cost": 9.04,
       "stop_px": 1545.6,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 1688.5,
-      "last_sma50": 1512.82,
+      "days_held": 6,
+      "last_close": 1650.8,
+      "last_sma50": 1521.11,
       "score": 1.37,
       "below_sma50_streak": 0,
-      "exit_next_open": false
-    },
-    {
-      "sleeve": "Mom V4",
-      "symbol": "ABDL",
-      "sector": "Fast Moving Consumer Goods",
-      "signal_date": "2026-12-03",
-      "entry_date": "2026-12-04",
-      "entry_px": 895.1,
-      "qty": 5,
-      "buy_cost": 12.04,
-      "stop_px": 823.49,
-      "target_px": null,
-      "days_held": 5,
-      "last_close": 837.75,
-      "last_sma50": 756.02,
-      "score": 1.27,
-      "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 1.31
     },
     {
       "sleeve": "Mom V4",
@@ -110,12 +96,13 @@
       "buy_cost": 10.65,
       "stop_px": 1819.76,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 2042.0,
-      "last_sma50": 1719.96,
+      "days_held": 6,
+      "last_close": 2015.6,
+      "last_sma50": 1731.04,
       "score": 1.17,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 1.08
     },
     {
       "sleeve": "Mom V4",
@@ -128,12 +115,13 @@
       "buy_cost": 13.36,
       "stop_px": 134.27,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 154.35,
-      "last_sma50": 131.44,
+      "days_held": 6,
+      "last_close": 149.07,
+      "last_sma50": 132.11,
       "score": 1.16,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 1.14
     },
     {
       "sleeve": "Mom V4",
@@ -146,12 +134,13 @@
       "buy_cost": 10.04,
       "stop_px": 1716.72,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 2011.4,
-      "last_sma50": 1661.79,
+      "days_held": 6,
+      "last_close": 2031.1,
+      "last_sma50": 1671.16,
       "score": 1.14,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 1.15
     },
     {
       "sleeve": "Mom V4",
@@ -164,12 +153,13 @@
       "buy_cost": 12.58,
       "stop_px": 477.8,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 512.85,
-      "last_sma50": 469.74,
+      "days_held": 6,
+      "last_close": 511.05,
+      "last_sma50": 471.88,
       "score": 1.08,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 0.97
     },
     {
       "sleeve": "Mom V4",
@@ -182,13 +172,28 @@
       "buy_cost": 12.15,
       "stop_px": 830.76,
       "target_px": null,
-      "days_held": 5,
-      "last_close": 911.95,
-      "last_sma50": 826.34,
+      "days_held": 6,
+      "last_close": 915.5,
+      "last_sma50": 830.27,
       "score": 1.05,
       "below_sma50_streak": 0,
-      "exit_next_open": false
+      "exit_next_open": false,
+      "last_mom_score": 1.15
     }
   ],
-  "pending_buys": []
+  "pending_buys": [
+    {
+      "sleeve": "Mom V4",
+      "symbol": "ETERNAL",
+      "sector": "Consumer Services",
+      "signal_date": "2026-12-11",
+      "ref_close": 402.95,
+      "est_qty": 12,
+      "alloc_cash": 5046.24,
+      "score": 1.34,
+      "score_label": "Mom 1.34",
+      "target_ref": null,
+      "stop_ref": 370.71
+    }
+  ]
 }
