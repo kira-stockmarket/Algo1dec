@@ -1,0 +1,56 @@
+name: Step 4E - Mom V4 Runner Flag Validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      hard_stop:
+        description: "Hard stop from entry (default 0.085 = -8.5%)"
+        required: true
+        default: "0.085"
+      stop_mode:
+        description: "close_next_open (all signals on close) or intraday_gtt"
+        required: true
+        default: "close_next_open"
+      slippage:
+        description: "Base one-way slippage (default 0.0015 = 15 bps)"
+        required: true
+        default: "0.0015"
+      stress_slippage:
+        description: "Stress one-way slippage (default 0.0025 = 25 bps)"
+        required: true
+        default: "0.0025"
+
+jobs:
+  runner-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run Step 4E Runner Flag Validation
+        run: |
+          python scripts/step4e_runner_flag_validation.py \
+            --hard-stop "${{ github.event.inputs.hard_stop }}" \
+            --stop-mode "${{ github.event.inputs.stop_mode }}" \
+            --slippage "${{ github.event.inputs.slippage }}" \
+            --stress-slippage "${{ github.event.inputs.stress_slippage }}"
+
+      - name: Upload Validation Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4e-runner-validation-${{ github.event.inputs.stop_mode }}
+          if-no-files-found: error
+          path: |
+            artifacts/step4e_runner_grid.csv
+            artifacts/step4e_stress_and_gates.csv
+            artifacts/step4e_runner_chart.png
