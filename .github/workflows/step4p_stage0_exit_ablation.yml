@@ -1,0 +1,48 @@
+name: Step 4P - Stage-0 Exit Ablation Lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      slippage:
+        description: "Base one-way slippage (default 0.0015 = 15 bps)"
+        required: true
+        default: "0.0015"
+      stress_slippage:
+        description: "Stress one-way slippage (default 0.0025 = 25 bps)"
+        required: true
+        default: "0.0025"
+
+jobs:
+  stage0-ablation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run Step 4P Stage-0 Exit Ablation (Full Universe + Ex-CUPID)
+        run: |
+          python scripts/step4p_stage0_exit_ablation.py \
+            --slippage "${{ github.event.inputs.slippage }}" \
+            --stress-slippage "${{ github.event.inputs.stress_slippage }}" \
+            --run-both
+
+      - name: Upload Step 4P Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4p-stage0-exit-ablation
+          if-no-files-found: error
+          path: |
+            artifacts/step4p_stage0_ablation_full.csv
+            artifacts/step4p_stage0_ablation_full.png
+            artifacts/step4p_stage0_ablation_ex_cupid.csv
+            artifacts/step4p_stage0_ablation_ex_cupid.png
