@@ -21,32 +21,68 @@ on:
         required: true
         default: "0.06"
       mom_cushion_pct:
-        description: "Mom V4 cushion threshold (0.0 = live baseline, 0.20 = +20%, 0.30 = +30%)"
+        description: "Stage 1 cushion threshold (0.0 = live baseline, 0.20 = +20%, 0.30 = +30%)"
         required: true
         default: "0.20"
       mom_cushion_type:
-        description: "Cushion exit type: donch (lowest low) or sma"
+        description: "Stage 1 exit type: donch, sma, or hw_trail"
         required: true
         type: choice
         default: "donch"
         options:
           - donch
           - sma
+          - hw_trail
       mom_cushion_donch:
-        description: "Donchian lookback days once cushioned (20, 30, 40, 50)"
+        description: "Stage 1 Donchian lookback days (20, 25, 30, 40, 50)"
         required: true
         type: choice
-        default: "30"
+        default: "25"
         options:
           - "20"
+          - "25"
           - "30"
           - "40"
           - "50"
       mom_cushion_sma:
-        description: "Slow SMA once cushioned (75, 100, 125, 150, 200)"
+        description: "Stage 1 Slow SMA (75, 100, 125, 150, 200)"
         required: true
         type: choice
         default: "125"
+        options:
+          - "75"
+          - "100"
+          - "125"
+          - "150"
+          - "200"
+      mom_stage2_pct:
+        description: "Stage 2 progressive cushion threshold (0.50 = +50%, 0.0 = disabled)"
+        required: true
+        default: "0.50"
+      mom_stage2_type:
+        description: "Stage 2 exit type: donch or sma"
+        required: true
+        type: choice
+        default: "donch"
+        options:
+          - donch
+          - sma
+      mom_stage2_donch:
+        description: "Stage 2 Donchian lookback days (20, 25, 30, 40, 50)"
+        required: true
+        type: choice
+        default: "50"
+        options:
+          - "20"
+          - "25"
+          - "30"
+          - "40"
+          - "50"
+      mom_stage2_sma:
+        description: "Stage 2 Slow SMA (75, 100, 125, 150, 200)"
+        required: true
+        type: choice
+        default: "200"
         options:
           - "75"
           - "100"
@@ -62,7 +98,7 @@ on:
         required: false
         default: ""
       compare_cushion:
-        description: "Export 4-way Baseline vs Capped Cushion comparison"
+        description: "Export 4-way Baseline vs 2Stg_20D25_50D50 vs Cush30_Donch30 vs Cush30_Donch40"
         required: true
         type: boolean
         default: true
@@ -104,6 +140,10 @@ jobs:
             --mom-cushion-type "${{ github.event.inputs.mom_cushion_type }}" \
             --mom-cushion-donch "${{ github.event.inputs.mom_cushion_donch }}" \
             --mom-cushion-sma "${{ github.event.inputs.mom_cushion_sma }}" \
+            --mom-stage2-pct "${{ github.event.inputs.mom_stage2_pct }}" \
+            --mom-stage2-type "${{ github.event.inputs.mom_stage2_type }}" \
+            --mom-stage2-donch "${{ github.event.inputs.mom_stage2_donch }}" \
+            --mom-stage2-sma "${{ github.event.inputs.mom_stage2_sma }}" \
             --mom-pos-cap "${{ github.event.inputs.mom_pos_cap }}" \
             $EXTRA_FLAGS
 
