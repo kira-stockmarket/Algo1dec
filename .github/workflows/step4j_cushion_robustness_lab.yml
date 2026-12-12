@@ -1,8 +1,16 @@
-name: Step 4J - Cushion Robustness Lab (66 Variations)
+name: Step 4J V2 - Honest 72-Variation Cushion Robustness Lab
 
 on:
   workflow_dispatch:
     inputs:
+      pos_cap:
+        description: "Max single-position sleeve weight (0.20 = 20% sleeve / ~10% portfolio, 0.0 = uncapped)"
+        required: true
+        default: "0.20"
+      exclude_symbols:
+        description: "Optional comma-separated symbols to exclude (e.g. CUPID)"
+        required: false
+        default: ""
       slippage:
         description: "Base one-way slippage (default 0.0015 = 15 bps)"
         required: true
@@ -29,18 +37,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install pandas numpy pyarrow matplotlib
 
-      - name: Run Step 4J Cushion Robustness Lab (66 Variations)
+      - name: Run Step 4J V2 Honest 72-Variation Cushion Lab
         run: |
+          EXTRA_FLAGS=""
+          if [ -n "${{ github.event.inputs.exclude_symbols }}" ]; then
+            EXTRA_FLAGS="--exclude-symbols ${{ github.event.inputs.exclude_symbols }}"
+          fi
           python scripts/step4j_cushion_robustness_lab.py \
+            --pos-cap "${{ github.event.inputs.pos_cap }}" \
             --slippage "${{ github.event.inputs.slippage }}" \
-            --stress-slippage "${{ github.event.inputs.stress_slippage }}"
+            --stress-slippage "${{ github.event.inputs.stress_slippage }}" \
+            $EXTRA_FLAGS
 
-      - name: Upload Step 4J Artifacts
+      - name: Upload Step 4J V2 Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: step4j-cushion-66-robustness
+          name: step4j-v2-cushion-72-honest
           if-no-files-found: error
           path: |
-            artifacts/step4j_cushion_66_leaderboard.csv
-            artifacts/step4j_cushion_plateau_summary.csv
-            artifacts/step4j_cushion_66_chart.png
+            artifacts/step4j_cushion_72_leaderboard.csv
+            artifacts/step4j_cushion_72_plateau_summary.csv
+            artifacts/step4j_cushion_72_chart.png
