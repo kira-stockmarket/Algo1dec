@@ -1,0 +1,97 @@
+name: Step 4N - Momentum-Only Backtest (2014-Present)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: true
+        default: "2014-01-01"
+      capital:
+        description: "Initial capital in INR"
+        required: true
+        default: "500000"
+      cash_yield:
+        description: "Idle cash yield p.a. (0.06 = 6% Liquid Bees, 0.0 = 0%)"
+        required: true
+        default: "0.06"
+      slots:
+        description: "Max concurrent positions (default 15)"
+        required: true
+        default: "15"
+      max_per_sector:
+        description: "Max positions per sector (default 3)"
+        required: true
+        default: "3"
+      pos_cap:
+        description: "Max single-position weight (0.10 = 10%, 0.20 = 20%, 0.0 = uncapped)"
+        required: true
+        default: "0.10"
+      skip_1m:
+        description: "Use 6-1M / 3-1M skip-month momentum ranking"
+        required: true
+        type: boolean
+        default: false
+      exclude_symbols:
+        description: "Optional comma-separated symbols to exclude (e.g. CUPID)"
+        required: false
+        default: ""
+      compare:
+        description: "Run 4-way 2014 comparison (Baseline vs 2Stg_10s_Cap20 vs 15s_Cap10_Breadth vs Skip1M)"
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  mom-only-2014:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run Momentum-Only 2014 Backtest
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ github.event.inputs.skip_1m }}" == "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --skip-1m"
+          fi
+          if [ "${{ github.event.inputs.compare }}" == "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --compare"
+          fi
+          if [ -n "${{ github.event.inputs.exclude_symbols }}" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --exclude-symbols ${{ github.event.inputs.exclude_symbols }}"
+          fi
+          python scripts/step4n_mom_only_2014_backtest.py \
+            --start-date "${{ github.event.inputs.start_date }}" \
+            --capital "${{ github.event.inputs.capital }}" \
+            --cash-yield "${{ github.event.inputs.cash_yield }}" \
+            --slots "${{ github.event.inputs.slots }}" \
+            --max-per-sector "${{ github.event.inputs.max_per_sector }}" \
+            --pos-cap "${{ github.event.inputs.pos_cap }}" \
+            $EXTRA_FLAGS
+
+      - name: Upload 2014 Backtest Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mom-only-2014-backtest
+          if-no-files-found: error
+          path: |
+            artifacts/mom_only_2014_summary.csv
+            artifacts/mom_only_2014_yearly.csv
+            artifacts/mom_only_2014_regimes.csv
+            artifacts/mom_only_2014_trades.csv
+            artifacts/mom_only_2014_open_positions.csv
+            artifacts/mom_only_2014_equity_curve.csv
+            artifacts/mom_only_2014_chart.png
+            artifacts/mom_only_2014_comparison.csv
+            artifacts/mom_only_2014_comparison.png
