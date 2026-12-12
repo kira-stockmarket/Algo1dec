@@ -21,9 +21,27 @@ on:
         required: true
         default: "0.06"
       mom_cushion_pct:
-        description: "Mom V4 cushion graduation threshold (0.0 = live baseline, 0.25 = +25%, 0.30 = +30%)"
+        description: "Mom V4 cushion threshold (0.0 = live baseline, 0.20 = +20%, 0.30 = +30%)"
         required: true
-        default: "0.25"
+        default: "0.20"
+      mom_cushion_type:
+        description: "Cushion exit type: donch (lowest low) or sma"
+        required: true
+        type: choice
+        default: "donch"
+        options:
+          - donch
+          - sma
+      mom_cushion_donch:
+        description: "Donchian lookback days once cushioned (20, 30, 40, 50)"
+        required: true
+        type: choice
+        default: "30"
+        options:
+          - "20"
+          - "30"
+          - "40"
+          - "50"
       mom_cushion_sma:
         description: "Slow SMA once cushioned (75, 100, 125, 150, 200)"
         required: true
@@ -35,8 +53,16 @@ on:
           - "125"
           - "150"
           - "200"
+      mom_pos_cap:
+        description: "Max Mom V4 single-position sleeve weight (0.20 = 20% sleeve / ~10% portfolio, 0.0 = uncapped)"
+        required: true
+        default: "0.20"
+      exclude_symbols:
+        description: "Optional comma-separated symbols to exclude (e.g. CUPID)"
+        required: false
+        default: ""
       compare_cushion:
-        description: "Also export side-by-side Baseline vs Cush25_125DMA vs Cush30_200DMA"
+        description: "Export 4-way Baseline vs Capped Cushion comparison"
         required: true
         type: boolean
         default: true
@@ -67,12 +93,18 @@ jobs:
           if [ "${{ github.event.inputs.compare_cushion }}" == "true" ]; then
             EXTRA_FLAGS="$EXTRA_FLAGS --compare-cushion"
           fi
+          if [ -n "${{ github.event.inputs.exclude_symbols }}" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --exclude-symbols ${{ github.event.inputs.exclude_symbols }}"
+          fi
           python scripts/step4a_v4_backtest.py \
             --start-date "${{ github.event.inputs.start_date }}" \
             --capital "${{ github.event.inputs.capital }}" \
             --cash-yield "${{ github.event.inputs.cash_yield }}" \
             --mom-cushion-pct "${{ github.event.inputs.mom_cushion_pct }}" \
+            --mom-cushion-type "${{ github.event.inputs.mom_cushion_type }}" \
+            --mom-cushion-donch "${{ github.event.inputs.mom_cushion_donch }}" \
             --mom-cushion-sma "${{ github.event.inputs.mom_cushion_sma }}" \
+            --mom-pos-cap "${{ github.event.inputs.mom_pos_cap }}" \
             $EXTRA_FLAGS
 
       - name: Upload Final Backtest Artifacts
