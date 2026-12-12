@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       start_date:
-        description: "Start date (YYYY-MM-DD, e.g. 2020-01-01)"
+        description: "Start date (YYYY-MM-DD, e.g. 2021-01-01)"
         required: true
-        default: "2020-01-01"
+        default: "2021-01-01"
       capital:
         description: "Initial capital in INR (split 50/50)"
         required: true
@@ -19,7 +19,27 @@ on:
       cash_yield:
         description: "Idle cash yield p.a. (0.0 matches live Step 4B; 0.06 for Liquid Bees)"
         required: true
-        default: "0.0"
+        default: "0.06"
+      mom_cushion_pct:
+        description: "Mom V4 cushion graduation threshold (0.0 = live baseline, 0.25 = +25%, 0.30 = +30%)"
+        required: true
+        default: "0.25"
+      mom_cushion_sma:
+        description: "Slow SMA once cushioned (75, 100, 125, 150, 200)"
+        required: true
+        type: choice
+        default: "125"
+        options:
+          - "75"
+          - "100"
+          - "125"
+          - "150"
+          - "200"
+      compare_cushion:
+        description: "Also export side-by-side Baseline vs Cush25_125DMA vs Cush30_200DMA"
+        required: true
+        type: boolean
+        default: true
 
 jobs:
   final-backtest:
@@ -40,15 +60,20 @@ jobs:
 
       - name: Run Final Dual-Sleeve V4 Backtest
         run: |
-          REBAL_FLAG=""
+          EXTRA_FLAGS=""
           if [ "${{ github.event.inputs.annual_rebalance }}" != "true" ]; then
-            REBAL_FLAG="--no-rebalance"
+            EXTRA_FLAGS="$EXTRA_FLAGS --no-rebalance"
+          fi
+          if [ "${{ github.event.inputs.compare_cushion }}" == "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --compare-cushion"
           fi
           python scripts/step4a_v4_backtest.py \
             --start-date "${{ github.event.inputs.start_date }}" \
             --capital "${{ github.event.inputs.capital }}" \
             --cash-yield "${{ github.event.inputs.cash_yield }}" \
-            $REBAL_FLAG
+            --mom-cushion-pct "${{ github.event.inputs.mom_cushion_pct }}" \
+            --mom-cushion-sma "${{ github.event.inputs.mom_cushion_sma }}" \
+            $EXTRA_FLAGS
 
       - name: Upload Final Backtest Artifacts
         uses: actions/upload-artifact@v4
@@ -63,3 +88,5 @@ jobs:
             artifacts/final_backtest_rebalances.csv
             artifacts/final_backtest_equity_curve.csv
             artifacts/final_backtest_chart.png
+            artifacts/final_backtest_cushion_comparison.csv
+            artifacts/final_backtest_cushion_comparison.png
