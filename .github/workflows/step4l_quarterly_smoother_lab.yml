@@ -1,0 +1,59 @@
+name: Step 4L - 4 New Exit Mechanics Lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      pos_cap:
+        description: "Max single-position sleeve weight (0.20 = 20% sleeve / ~10% portfolio, 0.0 = uncapped)"
+        required: true
+        default: "0.20"
+      exclude_symbols:
+        description: "Optional comma-separated symbols to exclude (e.g. CUPID)"
+        required: false
+        default: ""
+      slippage:
+        description: "Base one-way slippage (default 0.0015 = 15 bps)"
+        required: true
+        default: "0.0015"
+      stress_slippage:
+        description: "Stress one-way slippage (default 0.0025 = 25 bps)"
+        required: true
+        default: "0.0025"
+
+jobs:
+  new-mechanics-lab:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run Step 4L New Exit Mechanics Lab
+        run: |
+          EXTRA_FLAGS=""
+          if [ -n "${{ github.event.inputs.exclude_symbols }}" ]; then
+            EXTRA_FLAGS="--exclude-symbols ${{ github.event.inputs.exclude_symbols }}"
+          fi
+          python scripts/step4l_quarterly_smoother_lab.py \
+            --pos-cap "${{ github.event.inputs.pos_cap }}" \
+            --slippage "${{ github.event.inputs.slippage }}" \
+            --stress-slippage "${{ github.event.inputs.stress_slippage }}" \
+            $EXTRA_FLAGS
+
+      - name: Upload Step 4L Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4l-new-exit-mechanics
+          if-no-files-found: error
+          path: |
+            artifacts/step4l_new_mechanics_leaderboard.csv
+            artifacts/step4l_new_mechanics_chart.png
