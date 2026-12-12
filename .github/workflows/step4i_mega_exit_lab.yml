@@ -1,0 +1,45 @@
+name: Step 4I - Mega Exit Strategy Lab (42 Strategies)
+
+on:
+  workflow_dispatch:
+    inputs:
+      slippage:
+        description: "Base one-way slippage (default 0.0015 = 15 bps)"
+        required: true
+        default: "0.0015"
+      stress_slippage:
+        description: "Stress one-way slippage (default 0.0025 = 25 bps)"
+        required: true
+        default: "0.0025"
+
+jobs:
+  mega-exit-lab:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run Step 4I Mega Exit Lab (42 Strategies)
+        run: |
+          python scripts/step4i_mega_exit_lab.py \
+            --slippage "${{ github.event.inputs.slippage }}" \
+            --stress-slippage "${{ github.event.inputs.stress_slippage }}"
+
+      - name: Upload Mega Exit Lab Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4i-mega-exit-lab-42
+          if-no-files-found: error
+          path: |
+            artifacts/step4i_mega_exit_leaderboard.csv
+            artifacts/step4i_mega_exit_chart.png
