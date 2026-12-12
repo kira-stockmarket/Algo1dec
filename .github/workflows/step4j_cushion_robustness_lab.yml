@@ -1,0 +1,46 @@
+name: Step 4J - Cushion Robustness Lab (66 Variations)
+
+on:
+  workflow_dispatch:
+    inputs:
+      slippage:
+        description: "Base one-way slippage (default 0.0015 = 15 bps)"
+        required: true
+        default: "0.0015"
+      stress_slippage:
+        description: "Stress one-way slippage (default 0.0025 = 25 bps)"
+        required: true
+        default: "0.0025"
+
+jobs:
+  cushion-robustness-lab:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow matplotlib
+
+      - name: Run Step 4J Cushion Robustness Lab (66 Variations)
+        run: |
+          python scripts/step4j_cushion_robustness_lab.py \
+            --slippage "${{ github.event.inputs.slippage }}" \
+            --stress-slippage "${{ github.event.inputs.stress_slippage }}"
+
+      - name: Upload Step 4J Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4j-cushion-66-robustness
+          if-no-files-found: error
+          path: |
+            artifacts/step4j_cushion_66_leaderboard.csv
+            artifacts/step4j_cushion_plateau_summary.csv
+            artifacts/step4j_cushion_66_chart.png
