@@ -43,6 +43,121 @@ def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.93) -
     return stt + exch_sebi + gst + (slippage * notional) + dp_charge
 
 
+def apply_guardrail_rebalance(
+    state: dict,
+    ohlc_map: dict,
+    dt: pd.Timestamp,
+    dt_str: str,
+    trigger_over_wt: float,
+    target_over_wt: float,
+    reason_label: str,
+    slip: float,
+    dp_charge: float,
+) -> list[dict]:
+    """
+    Guardrail_70_to_60:
+      - Runs at session Open after pending sells (1A) and before pending buys (1B).
+      - If max(ml_eq, mom_eq) / total_eq >= trigger_over_wt (0.70), brings the overweight
+        sleeve back to target_over_wt (0.60).
+      - Transfers idle cash first (zero cost/tax), and only trims open positions pro-rata
+        at today's Open if free cash alone is insufficient.
+      - Returns closed trim trade dicts matching trade_ledger.csv schema.
+    """
+    open_positions = state.get("open_positions", [])
+
+    def px_open(p: dict) -> float:
+        bar = ohlc_map.get(p["symbol"], {}).get(dt)
+        if bar is not None and bar[0] > 0:
+            return float(bar[0])
+        return float(p.get("last_close", p["entry_px"]))
+
+    inv_ml = sum(int(p["qty"]) * px_open(p) for p in open_positions if p.get("sleeve") == SLEEVE_ML)
+    inv_mom = sum(int(p["qty"]) * px_open(p) for p in open_positions if p.get("sleeve") != SLEEVE_ML)
+
+    ml_eq = float(state["cash_ml"]) + inv_ml
+    mom_eq = float(state["cash_mom"]) + inv_mom
+    tot_eq = ml_eq + mom_eq
+    if tot_eq <= 0.0:
+        return []
+
+    if (max(ml_eq, mom_eq) / tot_eq) < trigger_over_wt:
+        return []
+
+    over_slv = SLEEVE_ML if ml_eq >= mom_eq else SLEEVE_MOM
+    over_cash_key = "cash_ml" if over_slv == SLEEVE_ML else "cash_mom"
+    under_cash_key = "cash_mom" if over_slv == SLEEVE_ML else "cash_ml"
+
+    need = max(ml_eq, mom_eq) - (tot_eq * target_over_wt)
+    if need < 1000.0:
+        return []
+
+    # 1) Move idle cash first (₹0 cost, ₹0 tax)
+    cash_move = min(float(state[over_cash_key]), need)
+    state[over_cash_key] = float(state[over_cash_key]) - cash_move
+    state[under_cash_key] = float(state[under_cash_key]) + cash_move
+    rem = need - cash_move
+
+    trim_trades: list[dict] = []
+    # 2) Pro-rata stock trims at Open only if cash wasn't enough
+    if rem > 1000.0:
+        over_pos = [
+            p for p in open_positions
+            if (p.get("sleeve") == SLEEVE_ML) == (over_slv == SLEEVE_ML) and int(p["qty"]) > 0
+        ]
+        vals = []
+        tot_v = 0.0
+        for p in over_pos:
+            bar = ohlc_map.get(p["symbol"], {}).get(dt)
+            if bar is None or bar[0] <= 0:
+                continue
+            opx = float(bar[0])
+            v = int(p["qty"]) * opx
+            vals.append((p, opx, v))
+            tot_v += v
+
+        if tot_v > 0.0:
+            frac = min(1.0, rem / tot_v)
+            for p, opx, _ in vals:
+                oq = int(p["qty"])
+                sq = min(oq, int(round(oq * frac)))
+                if sq <= 0:
+                    continue
+                sell_notional = sq * opx
+                sell_cost = calc_sell_cost(sell_notional, slip, dp_charge)
+                net_proceeds = max(0.0, sell_notional - sell_cost)
+                state[under_cash_key] = float(state[under_cash_key]) + net_proceeds
+
+                orig_bc = float(p.get("buy_cost", 0.0))
+                alloc_bc = orig_bc * (sq / oq)
+                p["buy_cost"] = round(orig_bc - alloc_bc, 2)
+                p["qty"] = oq - sq
+
+                epx = float(p["entry_px"])
+                cost_basis = (sq * epx) + alloc_bc
+                net_pnl = net_proceeds - cost_basis
+                net_ret = (net_pnl / cost_basis) if cost_basis > 0 else 0.0
+
+                trim_trades.append(
+                    {
+                        "sleeve": over_slv,
+                        "entry_date": p["entry_date"],
+                        "exit_date": dt_str,
+                        "symbol": p["symbol"],
+                        "sector": p["sector"],
+                        "qty": sq,
+                        "entry_px": p["entry_px"],
+                        "exit_px": round(opx, 2),
+                        "days_held": int(p.get("days_held", 0)),
+                        "exit_reason": reason_label,
+                        "net_pnl": round(net_pnl, 2),
+                        "net_ret": round(net_ret, 5),
+                    }
+                )
+            state["open_positions"] = [p for p in open_positions if int(p["qty"]) > 0]
+
+    return trim_trades
+
+
 def load_config(capital_override: float | None = None) -> dict:
     s3 = json.loads(STEP3_CONFIG.read_text()) if STEP3_CONFIG.exists() else {}
     s4 = json.loads(STEP4_CONFIG.read_text()) if STEP4_CONFIG.exists() else {}
@@ -52,6 +167,10 @@ def load_config(capital_override: float | None = None) -> dict:
         "initial_capital": float(s4.get("initial_capital", 500_000.0)),
         "ml_weight": 0.50,
         "mom_weight": 0.50,
+        # Sleeve drift guardrail (Guardrail_70_to_60: cap single sleeve at 70%, trim back to 60/40)
+        "rebal_trigger_over_wt": 0.70,
+        "rebal_target_over_wt": 0.60,
+        "rebal_reason": "rebal_guardrail_70_to_60",
         # Sleeve A: ML 22d
         "ml_max_positions": 6,
         "ml_max_per_sector": 2,
@@ -191,7 +310,7 @@ def load_market_data(
 def main() -> None:
     t0 = time.time()
     parser = argparse.ArgumentParser(
-        description="Step 4B: Final Dual-Sleeve V4 (50% ML 22d + 50% Mom V4 w/ 2d/-2% 50DMA + ScoreFade 45% Exit)."
+        description="Step 4B: Final Dual-Sleeve V4 (50% ML 22d + 50% Mom V4 w/ 2d/-2% 50DMA + ScoreFade 45% + Guardrail 70->60)."
     )
     parser.add_argument("--reset", action="store_true", help="Reset paper-trading ledger to fresh starting capital.")
     parser.add_argument("--capital", type=float, default=None)
@@ -298,6 +417,9 @@ def main() -> None:
     sma50_exit_buffer = float(cfg["sma50_exit_buffer_pct"])
     mom_score_fade_ratio = float(cfg["mom_score_fade_ratio"])
     mom_min_hold_days = int(cfg["mom_min_hold_days"])
+    rebal_trigger = float(cfg["rebal_trigger_over_wt"])
+    rebal_target = float(cfg["rebal_target_over_wt"])
+    rebal_reason = str(cfg["rebal_reason"])
 
     new_closed: list[dict] = []
     new_equity: list[dict] = []
@@ -344,6 +466,21 @@ def main() -> None:
                 }
             )
         state["open_positions"] = remaining_open
+
+        # 1A-bis. Sleeve Drift Guardrail (70% -> 60/40: cash first, pro-rata trims only if needed)
+        rebal_trims = apply_guardrail_rebalance(
+            state=state,
+            ohlc_map=ohlc_map,
+            dt=dt,
+            dt_str=dt_str,
+            trigger_over_wt=rebal_trigger,
+            target_over_wt=rebal_target,
+            reason_label=rebal_reason,
+            slip=slip,
+            dp_charge=dp_charge,
+        )
+        if rebal_trims:
+            new_closed.extend(rebal_trims)
 
         # 1B. Execute pending BUY orders from prior close at today's Open
         for order in state["pending_buys"]:
@@ -644,13 +781,15 @@ def main() -> None:
     total_ret = (nav / state["initial_capital"]) - 1.0
     ml_ret = (nav_ml / state["initial_capital_ml"]) - 1.0
     mom_ret = (nav_mom / state["initial_capital_mom"]) - 1.0
+    ml_wt_pct = (nav_ml / nav * 100.0) if nav > 0 else 50.0
+    mom_wt_pct = (nav_mom / nav * 100.0) if nav > 0 else 50.0
     regime = "BULLISH (Nifty > 50 DMA)" if state["nifty_above_50"] else "DEFENSIVE (Nifty < 50 DMA)"
 
     pending_sells = [p for p in state["open_positions"] if p.get("exit_next_open")]
 
     lines = [
         f"# Daily Dual-Sleeve V4 Order Sheet — {state['last_processed_date']}",
-        f"- **Combined NAV:** ₹{nav:,.2f} (**{total_ret:+.2%}** vs ₹{state['initial_capital']:,.0f}) | **Regime:** {regime}",
+        f"- **Combined NAV:** ₹{nav:,.2f} (**{total_ret:+.2%}** vs ₹{state['initial_capital']:,.0f}) | **Regime:** {regime} | **Split:** ML {ml_wt_pct:.1f}% / Mom {mom_wt_pct:.1f}% (Guardrail {int(rebal_trigger*100)}%→{int(rebal_target*100)}%)",
         f"- **Sleeve A ({SLEEVE_ML}):** ₹{nav_ml:,.2f} ({ml_ret:+.2%}) | Cash: ₹{state['cash_ml']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == SLEEVE_ML)}/{cfg['ml_max_positions']}",
         f"- **Sleeve B ({SLEEVE_MOM} — 50DMA + ScoreFade 45%):** ₹{nav_mom:,.2f} ({mom_ret:+.2%}) | Cash: ₹{state['cash_mom']:,.0f} | Slots: {sum(1 for p in state['open_positions'] if p['sleeve'] == SLEEVE_MOM)}/{cfg['mom_max_positions']}",
         "",
