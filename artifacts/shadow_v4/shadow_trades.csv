@@ -1,2 +1,3 @@
 trade_id,sleeve,symbol,sector,entry_date,exit_date,qty,entry_px,exit_px,days_held,cushion_stage,exit_reason,total_cost,net_pnl,net_ret_pct
-5,Mom V4,ABDL,Fast Moving Consumer Goods,2026-12-04,2026-12-11,5,895.1,823.49,6,0,stop,38.43,-396.48,-8.84
+9,Mom V4,CYIENT,Information Technology,2026-11-03,2026-11-11,4,1158.9,1096.0,6,0,sma50_v4_exit,39.55,-291.15,-6.26
+6,Mom V4,COFORGE,Information Technology,2026-11-03,2026-11-27,2,2104.9,2020.0,17,0,score_fade_45,37.53,-207.33,-4.91
