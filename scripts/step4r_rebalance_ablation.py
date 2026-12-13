@@ -1,11 +1,14 @@
 """
-Step 4R — Rebalancing Rules Backtest Ablation (2021–2026)
+Step 4R — Rebalancing & Drift-Guardrail Backtest Ablation (2021–2026)
 
-Compares 4 rebalancing rules on identical signals, OHLCV, and Zerodha delivery costs:
-  1. No_Rebalance             : Sleeves drift freely (current live tracker behavior)
-  2. Jan1_Full_5pct           : Jan 1st trading session, rebalance to 50/50 if drift >= 5% (cash first, then pro-rata trim)
-  3. Anytime_Full_10pct       : Any trading day drift >= 10% (60/40), rebalance to 50/50 (cash first, then pro-rata trim)
-  4. Hybrid_Jan1_Cash60_40    : Jan 1st full rebalance (>= 5% drift) + mid-year CASH-ONLY transfer if drift >= 10% (60/40)
+Compares 7 rebalancing & guardrail rules on identical signals, OHLCV, and Zerodha delivery costs:
+  1. No_Rebalance            : Sleeves drift freely (current live tracker behavior)
+  2. Jan1_Full_5pct          : Jan 1st session, reset to 50/50 if overweight sleeve >= 55%
+  3. Jan1_Guardrail_65_50    : Jan 1st session, reset to 50/50 only if overweight sleeve >= 65%
+  4. Guardrail_65_to_50      : Anytime overweight sleeve >= 65%, reset to 50/50
+  5. Guardrail_65_to_60      : Anytime overweight sleeve >= 65%, trim gently back to 60/40
+  6. Guardrail_70_to_50      : Anytime overweight sleeve >= 70%, reset to 50/50
+  7. Guardrail_70_to_60      : Anytime overweight sleeve >= 70%, trim gently back to 60/40
 
 Supports both:
   - `legacy` : Current live rules (50-DMA + ScoreFade 45% always ON, uncapped)
@@ -61,11 +64,18 @@ BASE_CFG = {
     "dp_charge": 15.93,
 }
 
+# Each mode specifies:
+#   jan1_only       : True = check only on 1st trading day of each new year; False = check every day
+#   trigger_over_wt : trigger when max(ml_wt, mom_wt) >= this threshold (None = disabled)
+#   target_over_wt  : bring the overweight sleeve down to this weight (e.g., 0.50 for 50/50, 0.60 for 60/40)
 REBAL_MODES = [
-    ("No_Rebalance", {"jan1_band": None, "anytime_full_band": None, "midyear_cash_band": None}),
-    ("Jan1_Full_5pct", {"jan1_band": 0.05, "anytime_full_band": None, "midyear_cash_band": None}),
-    ("Anytime_Full_10pct", {"jan1_band": None, "anytime_full_band": 0.10, "midyear_cash_band": None}),
-    ("Hybrid_Jan1_Cash60_40", {"jan1_band": 0.05, "anytime_full_band": None, "midyear_cash_band": 0.10}),
+    ("No_Rebalance",         {"jan1_only": False, "trigger_over_wt": None, "target_over_wt": 0.50}),
+    ("Jan1_Full_5pct",       {"jan1_only": True,  "trigger_over_wt": 0.55, "target_over_wt": 0.50}),
+    ("Jan1_Guardrail_65_50", {"jan1_only": True,  "trigger_over_wt": 0.65, "target_over_wt": 0.50}),
+    ("Guardrail_65_to_50",   {"jan1_only": False, "trigger_over_wt": 0.65, "target_over_wt": 0.50}),
+    ("Guardrail_65_to_60",   {"jan1_only": False, "trigger_over_wt": 0.65, "target_over_wt": 0.60}),
+    ("Guardrail_70_to_50",   {"jan1_only": False, "trigger_over_wt": 0.70, "target_over_wt": 0.50}),
+    ("Guardrail_70_to_60",   {"jan1_only": False, "trigger_over_wt": 0.70, "target_over_wt": 0.60}),
 ]
 
 
@@ -189,7 +199,7 @@ def execute_rebalance(
     dt_str: str,
     slip: float,
     dp_charge: float,
-    allow_stock_trims: bool,
+    target_over_wt: float,
     reason_label: str,
 ) -> tuple[bool, int, float]:
     def sleeve_eq(slv: str) -> float:
@@ -208,22 +218,22 @@ def execute_rebalance(
     if tot_eq <= 0:
         return False, 0, 0.0
 
-    target_eq = tot_eq / 2.0
-    over_slv = SLEEVE_ML if ml_eq > target_eq else SLEEVE_MOM
+    over_slv = SLEEVE_ML if ml_eq >= mom_eq else SLEEVE_MOM
     under_slv = SLEEVE_MOM if over_slv == SLEEVE_ML else SLEEVE_ML
-    need = abs(ml_eq - target_eq)
-
-    cash_move = min(cash[over_slv], need)
-    if not allow_stock_trims and cash_move < 1000.0:
+    over_eq = max(ml_eq, mom_eq)
+    target_eq = tot_eq * target_over_wt
+    need = over_eq - target_eq
+    if need < 1000.0:
         return False, 0, 0.0
 
+    cash_move = min(cash[over_slv], need)
     cash[over_slv] -= cash_move
     cash[under_slv] += cash_move
     rem = need - cash_move
     trims = 0
     trimmed_proceeds = 0.0
 
-    if allow_stock_trims and rem > 1000.0:
+    if rem > 1000.0:
         over_pos = [p for p in open_positions if p["sleeve"] == over_slv and p["qty"] > 0]
         vals = []
         tot_v = 0.0
@@ -360,9 +370,12 @@ def run_backtest(
                 rem_open.append(pos)
         open_positions = rem_open
 
-        # 1A-bis. Rebalancing Logic (Tested Modes)
-        if prev_dt is not None:
-            def cur_drift() -> float:
+        # 1A-bis. Rebalancing & Guardrail Logic
+        trig = rebal_cfg["trigger_over_wt"]
+        if prev_dt is not None and trig is not None:
+            is_new_year = dt.year != prev_dt.year
+            should_check = is_new_year if rebal_cfg["jan1_only"] else True
+            if should_check:
                 ml_inv = sum(
                     p["qty"] * (ohlc_map.get(p["symbol"], {}).get(dt, {}).get("open", p["last_close"]))
                     for p in open_positions
@@ -373,38 +386,21 @@ def run_backtest(
                     for p in open_positions
                     if p["sleeve"] == SLEEVE_MOM
                 )
-                tot = cash[SLEEVE_ML] + ml_inv + cash[SLEEVE_MOM] + mom_inv
-                return abs(((cash[SLEEVE_ML] + ml_inv) / tot) - 0.50) if tot > 0 else 0.0
+                ml_eq = cash[SLEEVE_ML] + ml_inv
+                mom_eq = cash[SLEEVE_MOM] + mom_inv
+                tot_eq = ml_eq + mom_eq
+                max_wt = (max(ml_eq, mom_eq) / tot_eq) if tot_eq > 0 else 0.50
 
-            is_new_year = dt.year != prev_dt.year
-            drift = cur_drift()
-
-            if is_new_year and rebal_cfg["jan1_band"] is not None and drift >= rebal_cfg["jan1_band"]:
-                did, trm, mv = execute_rebalance(
-                    cash, open_positions, closed_trades, ohlc_map, dt, dt_str, slip, dp_charge,
-                    allow_stock_trims=True, reason_label="jan1_rebal_trim",
-                )
-                if did:
-                    rebal_events += 1
-                    rebal_stock_trims += trm
-                    total_moved += mv
-            elif rebal_cfg["anytime_full_band"] is not None and drift >= rebal_cfg["anytime_full_band"]:
-                did, trm, mv = execute_rebalance(
-                    cash, open_positions, closed_trades, ohlc_map, dt, dt_str, slip, dp_charge,
-                    allow_stock_trims=True, reason_label="anytime_rebal_trim",
-                )
-                if did:
-                    rebal_events += 1
-                    rebal_stock_trims += trm
-                    total_moved += mv
-            elif (not is_new_year) and rebal_cfg["midyear_cash_band"] is not None and drift >= rebal_cfg["midyear_cash_band"]:
-                did, trm, mv = execute_rebalance(
-                    cash, open_positions, closed_trades, ohlc_map, dt, dt_str, slip, dp_charge,
-                    allow_stock_trims=False, reason_label="midyear_cash_rebal",
-                )
-                if did:
-                    rebal_events += 1
-                    total_moved += mv
+                if max_wt >= trig:
+                    did, trm, mv = execute_rebalance(
+                        cash, open_positions, closed_trades, ohlc_map, dt, dt_str, slip, dp_charge,
+                        target_over_wt=float(rebal_cfg["target_over_wt"]),
+                        reason_label=f"rebal_{rebal_name.lower()}",
+                    )
+                    if did:
+                        rebal_events += 1
+                        rebal_stock_trims += trm
+                        total_moved += mv
 
         # 1B. Execute pending BUYs
         for order in pending_buys:
@@ -578,7 +574,7 @@ def run_backtest(
                     if 0 < tq < pos["qty"]:
                         pos["pending_trim_qty"] = tq
 
-        eq_rows.append({"date": dt, "nav": nav, "ml_wt": nav_ml / nav if nav > 0 else 0.5})
+        eq_rows.append({"date": dt, "nav": nav, "max_slv_wt": max(nav_ml, nav_mom) / nav if nav > 0 else 0.5})
 
         # 4A. Queue ML BUYs
         ml_open = [p for p in open_positions if p["sleeve"] == SLEEVE_ML]
@@ -659,7 +655,7 @@ def run_backtest(
     rets = eq["nav"].pct_change().dropna()
     sharpe = float((rets.mean() / rets.std()) * np.sqrt(252.0)) if rets.std() > 0 else 0.0
     calmar = (cagr / abs(max_dd)) if max_dd < 0 else 0.0
-    max_drift = float((eq["ml_wt"] - 0.50).abs().max() * 100.0)
+    max_slv_wt = float(eq["max_slv_wt"].max() * 100.0)
 
     q_nav = eq["nav"].groupby(eq.index.to_period("Q")).last().pct_change().dropna()
     neg_q_nav = int((q_nav < 0).sum())
@@ -685,7 +681,7 @@ def run_backtest(
         "neg_q_real": neg_q_real,
         "neg_q_nav": neg_q_nav,
         "q1_2026_real_L": round(q1_2026, 2),
-        "max_drift_pct": round(max_drift, 1),
+        "max_slv_wt_pct": round(max_slv_wt, 1),
         "rebal_events": rebal_events,
         "rebal_trims": rebal_stock_trims,
         "moved_lakhs": round(total_moved / 1e5, 2),
@@ -695,9 +691,9 @@ def run_backtest(
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Backtest Rebalancing Rules Ablation (2021–2026).")
+    parser = argparse.ArgumentParser(description="Backtest Rebalancing & Guardrail Ablation (2021–2026).")
     parser.add_argument("--strategy", choices=["legacy", "v4", "both"], default="both")
-    parser.add_argument("--cash-yield", type=float, default=0.06, help="Idle cash yield p.a. (default 0.06; use 0.0 to match live)")
+    parser.add_argument("--cash-yield", type=float, default=0.0, help="Idle cash yield p.a. (default 0.0 to match live; 0.06 for Liquid Bees)")
     args = parser.parse_args()
 
     signals_df = normalize_dates(pd.read_parquet(SIGNALS_PARQUET))
@@ -722,7 +718,7 @@ def main() -> None:
     out_df = pd.DataFrame(results)
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     out_df.to_csv(OUT_CSV, index=False)
-    print(f"\n=== Rebalancing Ablation Results ({time.time() - t0:.1f}s | cash_yield={args.cash_yield:.0%}) ===")
+    print(f"\n=== Rebalancing & Guardrail Ablation ({time.time() - t0:.1f}s | cash_yield={args.cash_yield:.0%}) ===")
     print(out_df.to_string(index=False))
     print(f"\nSaved to {OUT_CSV}")
 
