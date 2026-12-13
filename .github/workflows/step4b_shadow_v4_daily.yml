@@ -1,16 +1,24 @@
 name: Step 4B - Shadow V4 Paper Tracker & Dashboard
 
 on:
+  schedule:
+    # Mon-Fri 18:15 IST (12:45 UTC) — adjust if your daily_signals job finishes later
+    - cron: "45 12 * * 1-5"
   workflow_dispatch:
     inputs:
       start_date:
-        description: "Optional initial start date (YYYY-MM-DD; ignored once shadow_state.json exists)"
+        description: "Initial start date (YYYY-MM-DD; requires reset_shadow=true if already initialized)"
         required: false
         default: ""
       capital:
         description: "Initial paper capital in INR"
         required: true
         default: "500000"
+      reset_shadow:
+        description: "Reset ONLY artifacts/shadow_v4 state before running (never touches live trades)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   shadow-v4-daily:
@@ -33,17 +41,21 @@ jobs:
 
       - name: Run Shadow V4 Tracker & Build Shadow Dashboard
         run: |
-          START_FLAG=""
+          EXTRA_FLAGS=""
           if [ -n "${{ github.event.inputs.start_date }}" ]; then
-            START_FLAG="--start-date ${{ github.event.inputs.start_date }}"
+            EXTRA_FLAGS="$EXTRA_FLAGS --start-date ${{ github.event.inputs.start_date }}"
           fi
-          python scripts/step4b_shadow_v4_tracker.py --capital "${{ github.event.inputs.capital }}" $START_FLAG
+          if [ "${{ github.event.inputs.reset_shadow }}" == "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --reset-shadow"
+          fi
+          CAPITAL="${{ github.event.inputs.capital || '500000' }}"
+          python scripts/step4b_shadow_v4_tracker.py --capital "$CAPITAL" $EXTRA_FLAGS
           python scripts/step5_shadow_dashboard.py
 
       - name: Commit ONLY artifacts/shadow_v4 (Live files untouched)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add artifacts/shadow_v4/
+          git add -f artifacts/shadow_v4/
           git diff --cached --quiet || git commit -m "Update Shadow V4 paper tracker & dashboard"
           git push
