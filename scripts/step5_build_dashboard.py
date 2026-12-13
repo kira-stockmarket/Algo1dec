@@ -3,9 +3,10 @@ Step 5 — Professional Broker-Console Dashboard for Current Live Portfolio (`do
 
 Combines ALL data sources from the original live dashboard (`data/portfolio/`,
 `artifacts/step4_config.json`, `artifacts/latest_signals.csv`) with the clean
-broker-terminal P&L calendar UI (Light/Dark toggle, FY/CY picker, daily green/red
-heatmap, monthly/quarterly matrix, click-through closed trades, live stop/target/50DMA
-status, sell/exit alerts, and Top 15 ML watchlist).
+broker-terminal P&L calendar UI (Light/Dark toggle, FY/CY picker, interactive
+Equity Curve + Rebalance Trigger markers, daily green/red heatmap, monthly/quarterly
+matrix, click-through closed trades, live stop/target/50DMA status, sell/exit alerts,
+and Top 15 ML watchlist).
 
 ISOLATION GUARANTEE:
   - Strictly READ-ONLY on `data/portfolio/`, `artifacts/step4_config.json`,
@@ -22,6 +23,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 PORTFOLIO_DIR = Path("data/portfolio")
@@ -74,6 +76,78 @@ def safe_float(val, default=None):
         return default
 
 
+def build_equity_and_rebalance_payload(
+    eq_df: pd.DataFrame, ledger_df: pd.DataFrame
+) -> tuple[list[dict], list[dict]]:
+    """
+    Builds:
+      - eq_series: [{d, nav, ml, mom, ml_wt}, ...] for the Chart.js equity curve
+      - rebal_events: [{d, nav, type, reason, before, after, trims, net_pnl}, ...]
+        Detects BOTH stock-trim rebalances (from trade_ledger.csv) and
+        cash-only guardrail transfers (from single-day sleeve weight snaps in equity_curve.csv).
+    """
+    if eq_df is None or eq_df.empty or "date" not in eq_df.columns or "nav" not in eq_df.columns:
+        return [], []
+
+    df = eq_df.copy().sort_values("date").reset_index(drop=True)
+    df["nav"] = pd.to_numeric(df["nav"], errors="coerce").fillna(0.0)
+    df["nav_ml"] = pd.to_numeric(df["nav_ml"], errors="coerce").fillna(0.0) if "nav_ml" in df.columns else 0.0
+    df["nav_mom"] = pd.to_numeric(df["nav_mom"], errors="coerce").fillna(0.0) if "nav_mom" in df.columns else 0.0
+    df["ml_wt"] = np.where(df["nav"] > 0, (df["nav_ml"] / df["nav"]) * 100.0, 50.0)
+
+    # 1) Stock-trim rebalances from trade_ledger.csv
+    trim_by_date: dict[str, dict] = {}
+    if ledger_df is not None and not ledger_df.empty and "exit_reason" in ledger_df.columns:
+        mask = ledger_df["exit_reason"].astype(str).str.contains("rebal", case=False, na=False)
+        for dt_str, grp in ledger_df.loc[mask].groupby("exit_date"):
+            trim_by_date[str(dt_str)] = {
+                "trims": int(len(grp)),
+                "net_pnl": round(float(pd.to_numeric(grp["net_pnl"], errors="coerce").fillna(0.0).sum()), 2),
+                "reason": str(grp["exit_reason"].iloc[0]),
+            }
+
+    # 2) Detect all rebalance dates (trim dates + cash-only guardrail jumps)
+    rebal_events: list[dict] = []
+    for i in range(1, len(df)):
+        dt_str = str(df.loc[i, "date"])
+        prev_wt = float(df.loc[i - 1, "ml_wt"])
+        cur_wt = float(df.loc[i, "ml_wt"])
+        prev_max = max(prev_wt, 100.0 - prev_wt)
+        cur_max = max(cur_wt, 100.0 - cur_wt)
+        wt_shift = abs(cur_wt - prev_wt)
+
+        is_trim = dt_str in trim_by_date
+        # Cash-only guardrail: prior day >= 64% in one sleeve and weight snapped back by >= 4.5% in 1 session
+        is_cash_rebal = (not is_trim) and (prev_max >= 64.0) and (wt_shift >= 4.5) and (cur_max < prev_max)
+
+        if is_trim or is_cash_rebal:
+            info = trim_by_date.get(dt_str, {})
+            rebal_events.append(
+                {
+                    "d": dt_str,
+                    "nav": round(float(df.loc[i, "nav"]), 2),
+                    "type": "Stock trim" if is_trim else "Cash-only",
+                    "reason": info.get("reason", "guardrail_cash_transfer"),
+                    "before": f"ML {prev_wt:.1f}% / Mom {100.0 - prev_wt:.1f}%",
+                    "after": f"ML {cur_wt:.1f}% / Mom {100.0 - cur_wt:.1f}%",
+                    "trims": int(info.get("trims", 0)),
+                    "net_pnl": float(info.get("net_pnl", 0.0)),
+                }
+            )
+
+    eq_series = [
+        {
+            "d": str(r.date),
+            "nav": round(float(r.nav), 2),
+            "ml": round(float(r.nav_ml), 2),
+            "mom": round(float(r.nav_mom), 2),
+            "ml_wt": round(float(r.ml_wt), 1),
+        }
+        for r in df.itertuples(index=False)
+    ]
+    return eq_series, rebal_events
+
+
 def build_payload(portfolio_dir: Path = PORTFOLIO_DIR) -> dict:
     state_path = portfolio_dir / "portfolio_state.json"
     if not state_path.exists():
@@ -91,10 +165,14 @@ def build_payload(portfolio_dir: Path = PORTFOLIO_DIR) -> dict:
     min_to_mom = float(cfg.get("min_turnover_cr_mom", 10.0))
     sma50_exit_days = int(cfg.get("sma50_exit_days", 2))
     sma50_exit_buffer = float(cfg.get("sma50_exit_buffer_pct", 0.02))
+    rebal_trigger = safe_float(cfg.get("rebal_trigger_over_wt"), None)
+    rebal_target = safe_float(cfg.get("rebal_target_over_wt"), None)
 
     ledger_df = safe_read_df(portfolio_dir / "trade_ledger.csv")
     eq_df = safe_read_df(portfolio_dir / "equity_curve.csv")
     signals = safe_read_records(LATEST_SIGNALS_CSV)
+
+    eq_series, rebal_events = build_equity_and_rebalance_payload(eq_df, ledger_df)
 
     init_cap = float(state.get("initial_capital", 500_000.0))
     init_ml = float(state.get("initial_capital_ml", init_cap * 0.5))
@@ -335,6 +413,8 @@ def build_payload(portfolio_dir: Path = PORTFOLIO_DIR) -> dict:
             "ml_max_positions": ml_max_pos,
             "mom_max_positions": mom_max_pos,
             "horizon": horizon,
+            "rebal_trigger": rebal_trigger,
+            "rebal_target": rebal_target,
             "gate": {
                 "p_hit": prob_thresh,
                 "pred_mae": max_mae,
@@ -345,6 +425,8 @@ def build_payload(portfolio_dir: Path = PORTFOLIO_DIR) -> dict:
             },
             "shadow_ref": shadow_ref,
         },
+        "eq": eq_series,
+        "rebals": rebal_events,
         "pending_buys": pending_buys,
         "sell_alerts": sell_alerts,
         "trades": trades_list,
@@ -359,10 +441,11 @@ HTML_TEMPLATE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Dual-Sleeve V4 — Live Portfolio Console</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <style>
 :root{
   --bg:#ffffff;--surf:#ffffff;--fg:#2f3440;--mut:#737987;--line:#e6e8ec;--empty:#f0f1f3;
-  --acc:#1d5fd0;--up:#16803c;--dn:#d6402b;--warn:#b45309;
+  --acc:#1d5fd0;--up:#16803c;--dn:#d6402b;--warn:#b45309;--pink:#db2777;
   --g1:#bdebbd;--g2:#7fd87f;--g3:#2fbf3f;--r1:#ffc1bc;--r2:#ff7d78;--r3:#e91d12;
   --pill-bg:#f3f4f6;--f:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
   color-scheme:light;
@@ -370,14 +453,14 @@ HTML_TEMPLATE = r"""<!doctype html>
 @media(prefers-color-scheme:dark){
   :root:not([data-theme="light"]){
     --bg:#15171c;--surf:#1a1d24;--fg:#e4e6eb;--mut:#969cab;--line:#2c3039;--empty:#252932;
-    --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;
+    --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;--pink:#f472b6;
     --g1:#1f4a2c;--g2:#2c8044;--g3:#4cd46a;--r1:#58282a;--r2:#a63b37;--r3:#ff544a;
     --pill-bg:#232732;color-scheme:dark;
   }
 }
 :root[data-theme="dark"]{
   --bg:#15171c;--surf:#1a1d24;--fg:#e4e6eb;--mut:#969cab;--line:#2c3039;--empty:#252932;
-  --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;
+  --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;--pink:#f472b6;
   --g1:#1f4a2c;--g2:#2c8044;--g3:#4cd46a;--r1:#58282a;--r2:#a63b37;--r3:#ff544a;
   --pill-bg:#232732;color-scheme:dark;
 }
@@ -412,6 +495,14 @@ button[aria-pressed="true"]{border-color:var(--acc);color:var(--acc);font-weight
 .cards .lbl{font-size:11.5px;color:var(--mut);display:block}
 .cards b{display:block;font-size:18px;font-weight:600;margin-top:5px}
 .cards .sub{font-size:11px;color:var(--mut);display:block;margin-top:3px}
+.chart-box{border:1px solid var(--line);border-radius:4px;padding:14px;background:var(--surf)}
+.chart-wrap{height:260px;position:relative;margin-top:10px}
+.rebal-strip{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px;font-size:11.5px}
+.rebal-chip{
+  padding:4px 8px;border-radius:4px;border:1px solid rgba(236,72,153,.4);
+  background:rgba(236,72,153,.09);color:var(--fg);
+}
+.rebal-chip b{color:var(--pink)}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 @media(max-width:900px){.two{grid-template-columns:1fr}}
 .scroll{overflow-x:auto}
@@ -457,6 +548,18 @@ th:first-child,td:first-child,th.l,td.l{text-align:left}
   </div>
 
   <div class="cards" id="cards"></div>
+
+  <section class="chart-box">
+    <div class="headrow" style="margin-bottom:2px">
+      <div>
+        <h2 style="margin:0">Portfolio Equity Curve &amp; Rebalance Triggers</h2>
+        <div class="mut" id="rebalSub" style="font-size:12px;margin-top:2px"></div>
+      </div>
+      <div class="bar" id="eqRangeBar"></div>
+    </div>
+    <div class="chart-wrap"><canvas id="navChart"></canvas></div>
+    <div class="rebal-strip" id="rebalStrip"></div>
+  </section>
 
   <div class="two">
     <section>
@@ -505,12 +608,15 @@ const DATA = __PAYLOAD_JSON__;
 const T = DATA.trades;
 const O = DATA.open;
 const M = DATA.meta;
+const EQ = DATA.eq || [];
+const REBALS = DATA.rebals || [];
 const BUYS = DATA.pending_buys || [];
 const SELLS = DATA.sell_alerts || [];
 const WL = DATA.watchlist || [];
 const MN = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
 
 let fy = true, yr = null, sl = "All", day = null, mon = null, qm = false, qSearch = "";
+let eqRange = "ALL", navChartInst = null;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 const inr = v => (v < 0 ? "-" : "") + "₹" + Math.abs(v).toLocaleString("en-IN", {maximumFractionDigits: 0});
@@ -522,17 +628,19 @@ const yl = y => fy ? `FY ${y}-${String(y+1).slice(2)}` : String(y);
 const sumPnl = a => a.reduce((s, t) => s + t[7], 0);
 const nice = d => d && d.length >= 10 ? `${+d.slice(8,10)} ${MN[+d.slice(5,7)-1]} ${d.slice(0,4)}` : (d || "–");
 
+function isDarkMode(){
+  const dt = document.documentElement.getAttribute("data-theme");
+  if(dt) return dt === "dark";
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
 function initTheme(){
   const btn = $("themeBtn");
-  const curDark = () => {
-    const dt = document.documentElement.getAttribute("data-theme");
-    if(dt) return dt === "dark";
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  };
-  const sync = () => { btn.textContent = curDark() ? "Light mode" : "Dark mode"; };
+  const sync = () => { btn.textContent = isDarkMode() ? "Light mode" : "Dark mode"; };
   btn.onclick = () => {
-    document.documentElement.setAttribute("data-theme", curDark() ? "light" : "dark");
+    document.documentElement.setAttribute("data-theme", isDarkMode() ? "light" : "dark");
     sync();
+    renderNavChart();
   };
   sync();
 }
@@ -545,6 +653,107 @@ function btns(id, items, cur, fn){
     b.setAttribute("aria-pressed", v === cur);
     b.onclick = () => { fn(v); render(); };
     $(id).append(b);
+  }
+}
+
+function renderNavChart(){
+  btns("eqRangeBar", [["ALL","All"],["1Y","1Y"],["YTD","YTD"]], eqRange, v => { eqRange = v; });
+  const sub = $("rebalSub");
+  const strip = $("rebalStrip");
+
+  if(!EQ.length || typeof Chart === "undefined"){
+    if(sub) sub.textContent = "Equity curve data unavailable.";
+    if(strip) strip.innerHTML = "";
+    return;
+  }
+
+  const lastDate = EQ[EQ.length - 1].d;
+  const lastYr = lastDate.slice(0, 4);
+  let rows = EQ;
+  if(eqRange === "YTD") rows = EQ.filter(x => x.d.startsWith(lastYr));
+  else if(eqRange === "1Y") rows = EQ.slice(-252);
+
+  const rebalMap = new Map(REBALS.map(r => [r.d, r]));
+  const labels = rows.map(x => x.d);
+  const navVals = rows.map(x => x.nav);
+  const mlVals = rows.map(x => x.ml);
+  const momVals = rows.map(x => x.mom);
+  const rebalPts = rows.map(x => (rebalMap.has(x.d) ? x.nav : null));
+
+  const dark = isDarkMode();
+  const gridCol = dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)";
+  const txtCol = dark ? "#969cab" : "#737987";
+
+  const ctx = $("navChart").getContext("2d");
+  if(navChartInst) navChartInst.destroy();
+
+  navChartInst = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        { label: "Combined NAV", data: navVals, borderColor: dark ? "#4cc774" : "#16803c", borderWidth: 2, pointRadius: 0, tension: 0.15 },
+        { label: "ML 22d", data: mlVals, borderColor: dark ? "#6c9cff" : "#1d5fd0", borderWidth: 1.4, borderDash: [4, 3], pointRadius: 0, tension: 0.15 },
+        { label: "Mom V4", data: momVals, borderColor: dark ? "#fbbf24" : "#d97706", borderWidth: 1.4, borderDash: [4, 3], pointRadius: 0, tension: 0.15 },
+        {
+          label: "Rebalance Triggered",
+          data: rebalPts,
+          showLine: false,
+          pointStyle: "rectRot",
+          pointRadius: 7,
+          pointHoverRadius: 9,
+          pointBackgroundColor: "#ec4899",
+          pointBorderColor: "#ffffff",
+          pointBorderWidth: 1.5
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { labels: { color: txtCol, boxWidth: 12, font: { size: 11 } } },
+        tooltip: {
+          callbacks: {
+            label: c => {
+              if(c.dataset.label === "Rebalance Triggered"){
+                const ev = rebalMap.get(labels[c.dataIndex]);
+                return ev ? `◆ Rebalance (${ev.type}): ${ev.before} → ${ev.after}` : null;
+              }
+              return `${c.dataset.label}: ${inr(Number(c.raw))}`;
+            }
+          }
+        }
+      },
+      scales: {
+        x: { ticks: { color: txtCol, maxTicksLimit: 8, font: { size: 11 } }, grid: { display: false } },
+        y: {
+          ticks: {
+            color: txtCol,
+            font: { size: 11 },
+            callback: v => "₹" + (v / 1e5).toFixed(1) + "L"
+          },
+          grid: { color: gridCol }
+        }
+      }
+    }
+  });
+
+  const guardTxt = (M.rebal_trigger && M.rebal_target)
+    ? `Guardrail ${(M.rebal_trigger*100).toFixed(0)}%→${(M.rebal_target*100).toFixed(0)}% active`
+    : "Rebalance monitor";
+  if(sub) sub.textContent = `${guardTxt} · ${REBALS.length} rebalance event${REBALS.length === 1 ? "" : "s"} detected across history`;
+  if(strip){
+    if(!REBALS.length){
+      strip.innerHTML = `<span class="mut">No rebalance event triggered yet.</span>`;
+    } else {
+      strip.innerHTML = REBALS.map(ev =>
+        `<span class="rebal-chip">
+          <b>◆ ${nice(ev.d)}</b> · ${esc(ev.type)} · ${esc(ev.before)} → <b>${esc(ev.after)}</b>${ev.trims ? ` (${ev.trims} trim${ev.trims > 1 ? "s" : ""})` : ""}
+        </span>`
+      ).join("");
+    }
   }
 }
 
@@ -637,7 +846,9 @@ function renderWatchlist(){
 }
 
 function render(){
-  $("subtitle").textContent = `50% ML 22d (${M.ml_max_positions} slots) + 50% Mom V4 (${M.mom_max_positions} slots, 50-DMA & ScoreFade 45%) • As of ${nice(M.as_of)} • Updated ${M.generated_at}`;
+  const mlPct = M.nav > 0 ? (M.nav_ml / M.nav * 100).toFixed(1) : "50.0";
+  const momPct = M.nav > 0 ? (M.nav_mom / M.nav * 100).toFixed(1) : "50.0";
+  $("subtitle").textContent = `50% ML 22d (${M.ml_max_positions} slots) + 50% Mom V4 (${M.mom_max_positions} slots, 50-DMA & ScoreFade 45%) • Split ${mlPct}%/${momPct}% • As of ${nice(M.as_of)} • Updated ${M.generated_at}`;
   const regHtml = M.nifty_above_50
     ? `<span class="up">BULLISH (Nifty &gt; 50 DMA)</span>`
     : `<span class="dn">DEFENSIVE (Nifty &lt; 50 DMA)</span>`;
@@ -679,6 +890,7 @@ function render(){
     + card("Trades won", `${cur.filter(t => t[7] > 0).length} of ${cur.length}`, `Green/red days: ${wDays} / ${dv.length - wDays}`)
     + card("Best / worst exit day", dv.length ? `${col(Math.max(...dv))}` : "–", dv.length ? `Worst: ${inr(Math.min(...dv))}` : "No exits in period");
 
+  renderNavChart();
   renderOrdersAndAlerts();
 
   // Open Positions Table
@@ -826,7 +1038,7 @@ def main() -> None:
     out_path.write_text(html_doc, encoding="utf-8")
     print(
         f"Done in {time.time() - t0:.2f}s! Generated {out_path} "
-        f"(as of {payload['meta']['as_of']}, {len(html_doc):,} bytes)",
+        f"(as of {payload['meta']['as_of']}, {len(html_doc):,} bytes, {len(payload['rebals'])} rebalance events)",
         flush=True,
     )
 
