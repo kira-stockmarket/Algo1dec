@@ -38,7 +38,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy pyarrow
+          pip install pandas numpy pyarrow tabulate
 
       - name: Run Rebalancing Ablation Backtest
         run: |
