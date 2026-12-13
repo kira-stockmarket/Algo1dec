@@ -1,6 +1,25 @@
+"""
+Step 5 — Professional Broker-Console Dashboard for Current Live Portfolio (`docs/index.html`)
+
+Combines ALL data sources from the original live dashboard (`data/portfolio/`,
+`artifacts/step4_config.json`, `artifacts/latest_signals.csv`) with the clean
+broker-terminal P&L calendar UI (Light/Dark toggle, FY/CY picker, daily green/red
+heatmap, monthly/quarterly matrix, click-through closed trades, live stop/target/50DMA
+status, sell/exit alerts, and Top 15 ML watchlist).
+
+ISOLATION GUARANTEE:
+  - Strictly READ-ONLY on `data/portfolio/`, `artifacts/step4_config.json`,
+    `artifacts/latest_signals.csv`, and optional `artifacts/shadow_v4/shadow_equity_curve.csv`.
+  - Writes ONLY `docs/index.html`.
+  - Never modifies live trades, `portfolio_state.json`, or shadow files.
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -13,6 +32,7 @@ EQUITY_CSV = PORTFOLIO_DIR / "equity_curve.csv"
 ARTIFACTS_DIR = Path("artifacts")
 LATEST_SIGNALS_CSV = ARTIFACTS_DIR / "latest_signals.csv"
 STEP4_CONFIG = ARTIFACTS_DIR / "step4_config.json"
+SHADOW_V4_EQUITY = ARTIFACTS_DIR / "shadow_v4" / "shadow_equity_curve.csv"
 
 DOCS_DIR = Path("docs")
 OUT_HTML = DOCS_DIR / "index.html"
@@ -22,24 +42,45 @@ SLEEVE_MOM = "Mom V4"
 
 
 def norm_sleeve(val: str | None) -> str:
-    if not val or val == SLEEVE_ML:
+    if not val or str(val).strip() == SLEEVE_ML:
         return SLEEVE_ML
     return SLEEVE_MOM
 
 
-def safe_read_csv(path: Path) -> list[dict]:
+def safe_read_df(path: Path) -> pd.DataFrame:
     if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path)
+    except Exception:
+        return pd.DataFrame()
+
+
+def safe_read_records(path: Path) -> list[dict]:
+    df = safe_read_df(path)
+    if df.empty:
         return []
-    df = pd.read_csv(path)
     return json.loads(df.to_json(orient="records"))
 
 
-def build_payload() -> dict:
-    if not STATE_JSON.exists():
-        raise FileNotFoundError(f"Missing {STATE_JSON}. Run Step 4B first.")
+def safe_float(val, default=None):
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+        return round(float(val), 2)
+    except Exception:
+        return default
 
-    state = json.loads(STATE_JSON.read_text())
-    cfg = json.loads(STEP4_CONFIG.read_text()) if STEP4_CONFIG.exists() else {}
+
+def build_payload(portfolio_dir: Path = PORTFOLIO_DIR) -> dict:
+    state_path = portfolio_dir / "portfolio_state.json"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Missing {state_path}. Run Step 4B first.")
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    cfg = json.loads(STEP4_CONFIG.read_text(encoding="utf-8")) if STEP4_CONFIG.exists() else {}
 
     horizon = int(cfg.get("horizon_sessions", 22))
     ml_max_pos = int(cfg.get("ml_max_positions", 6))
@@ -51,190 +92,245 @@ def build_payload() -> dict:
     sma50_exit_days = int(cfg.get("sma50_exit_days", 2))
     sma50_exit_buffer = float(cfg.get("sma50_exit_buffer_pct", 0.02))
 
-    ledger = safe_read_csv(LEDGER_CSV)
-    for t in ledger:
-        t["sleeve"] = norm_sleeve(t.get("sleeve"))
-
-    equity = safe_read_csv(EQUITY_CSV)
-    signals = safe_read_csv(LATEST_SIGNALS_CSV)
-
-    last_dt = state.get("last_processed_date") or (equity[-1]["date"] if equity else "N/A")
-    nifty_above_50 = bool(state.get("nifty_above_50", False))
-    open_positions = state.get("open_positions", [])
-    pending_buys = [{**b, "sleeve": norm_sleeve(b.get("sleeve"))} for b in state.get("pending_buys", [])]
-
-    live_rows = []
-    sell_alerts = []
-    unrealized_pnl = 0.0
-    inv_ml = 0.0
-    inv_mom = 0.0
-    open_ml = 0
-    open_mom = 0
-
-    for p in open_positions:
-        sleeve = norm_sleeve(p.get("sleeve"))
-        cmp_px = float(p["last_close"])
-        entry_px = float(p["entry_px"])
-        stop_px = float(p["stop_px"])
-        target_px = float(p["target_px"]) if p.get("target_px") is not None else None
-        sma50_px = float(p["last_sma50"]) if p.get("last_sma50") is not None else None
-        qty = int(p["qty"])
-        days = int(p["days_held"])
-        below_streak = int(p.get("below_sma50_streak", 0))
-        exit_next_open = bool(p.get("exit_next_open", False))
-
-        mv = qty * cmp_px
-        cost_basis = qty * entry_px + float(p.get("buy_cost", 0.0))
-        u_pnl = mv - cost_basis
-        u_ret = (cmp_px / entry_px) - 1.0 if entry_px > 0 else 0.0
-        to_stop = (cmp_px / stop_px) - 1.0 if stop_px > 0 else 0.0
-        to_target = (target_px / cmp_px) - 1.0 if (target_px is not None and cmp_px > 0) else None
-        to_sma50 = (cmp_px / sma50_px) - 1.0 if (sma50_px is not None and sma50_px > 0) else None
-
-        if sleeve == SLEEVE_ML:
-            inv_ml += mv
-            open_ml += 1
-        else:
-            inv_mom += mv
-            open_mom += 1
-        unrealized_pnl += u_pnl
-
-        live_rows.append(
-            {
-                **p,
-                "sleeve": sleeve,
-                "cmp": round(cmp_px, 2),
-                "market_value": round(mv, 2),
-                "unrealized_pnl": round(u_pnl, 2),
-                "unrealized_ret": round(u_ret, 4),
-                "to_stop_pct": round(to_stop, 4),
-                "to_target_pct": round(to_target, 4) if to_target is not None else None,
-                "to_sma50_pct": round(to_sma50, 4) if to_sma50 is not None else None,
-                "horizon": horizon if sleeve == SLEEVE_ML else None,
-                "below_sma50_streak": below_streak,
-                "exit_next_open": exit_next_open,
-            }
-        )
-
-        if exit_next_open:
-            dma_txt = f"50 DMA ₹{sma50_px:.2f}" if sma50_px is not None else "50 DMA"
-            trigger_txt = (
-                f"{below_streak}d < 50 DMA"
-                if below_streak >= sma50_exit_days
-                else f">= {sma50_exit_buffer * 100:.0f}% below 50 DMA"
-            )
-            sell_alerts.append(
-                {
-                    "sleeve": sleeve,
-                    "symbol": p["symbol"],
-                    "type": "SELL NEXT OPEN (V4 50 DMA)",
-                    "qty": qty,
-                    "cmp": round(cmp_px, 2),
-                    "note": f"Triggered V4 exit ({trigger_txt}; {dma_txt}) — sell at next session Open ({u_ret * 100:+.2f}%)",
-                }
-            )
-        elif sleeve == SLEEVE_MOM and below_streak >= 1:
-            dma_txt = f"₹{sma50_px:.2f}" if sma50_px is not None else "50 DMA"
-            sell_alerts.append(
-                {
-                    "sleeve": sleeve,
-                    "symbol": p["symbol"],
-                    "type": "DAY 1 < 50 DMA",
-                    "qty": qty,
-                    "cmp": round(cmp_px, 2),
-                    "note": f"Day 1 close below 50 DMA ({dma_txt}) — exits next open if it closes < 50 DMA again tomorrow",
-                }
-            )
-        elif sleeve == SLEEVE_ML and days >= horizon - 1:
-            sell_alerts.append(
-                {
-                    "sleeve": sleeve,
-                    "symbol": p["symbol"],
-                    "type": "TIME_EXIT_DUE",
-                    "qty": qty,
-                    "cmp": round(cmp_px, 2),
-                    "note": f"Day {days}/{horizon} — exit at next session close if target/stop not hit",
-                }
-            )
-        elif to_stop <= 0.02:
-            sell_alerts.append(
-                {
-                    "sleeve": sleeve,
-                    "symbol": p["symbol"],
-                    "type": "NEAR_STOP",
-                    "qty": qty,
-                    "cmp": round(cmp_px, 2),
-                    "note": f"Within {to_stop * 100:.1f}% of -8% stop — verify GTT at ₹{stop_px:.2f}",
-                }
-            )
-        elif to_target is not None and to_target <= 0.03:
-            sell_alerts.append(
-                {
-                    "sleeve": sleeve,
-                    "symbol": p["symbol"],
-                    "type": "NEAR_TARGET",
-                    "qty": qty,
-                    "cmp": round(cmp_px, 2),
-                    "note": f"Within {to_target * 100:.1f}% of +20% target — verify GTT at ₹{target_px:.2f}",
-                }
-            )
-        elif sleeve == SLEEVE_MOM and to_sma50 is not None and to_sma50 <= 0.025:
-            sell_alerts.append(
-                {
-                    "sleeve": sleeve,
-                    "symbol": p["symbol"],
-                    "type": "NEAR_50DMA",
-                    "qty": qty,
-                    "cmp": round(cmp_px, 2),
-                    "note": f"Within {to_sma50 * 100:.1f}% of 50 DMA (₹{sma50_px:.2f}) — watch close",
-                }
-            )
-
-    today_exits = [t for t in ledger if str(t.get("exit_date")) == str(last_dt)]
-    for t in today_exits:
-        sell_alerts.append(
-            {
-                "sleeve": norm_sleeve(t.get("sleeve")),
-                "symbol": t["symbol"],
-                "type": f"CLOSED ({str(t.get('exit_reason', '')).upper()})",
-                "qty": int(t["qty"]),
-                "cmp": round(float(t["exit_px"]), 2),
-                "note": f"Closed on {last_dt} | Net P&L: ₹{float(t['net_pnl']):,.0f} ({float(t['net_ret']) * 100:+.2f}%)",
-            }
-        )
+    ledger_df = safe_read_df(portfolio_dir / "trade_ledger.csv")
+    eq_df = safe_read_df(portfolio_dir / "equity_curve.csv")
+    signals = safe_read_records(LATEST_SIGNALS_CSV)
 
     init_cap = float(state.get("initial_capital", 500_000.0))
     init_ml = float(state.get("initial_capital_ml", init_cap * 0.5))
     init_mom = float(state.get("initial_capital_mom", init_cap - init_ml))
     cash_ml = float(state.get("cash_ml", 0.0))
     cash_mom = float(state.get("cash_mom", 0.0))
-    cash = cash_ml + cash_mom
+
+    last_dt = str(
+        state.get("last_processed_date")
+        or (str(eq_df["date"].iloc[-1]) if not eq_df.empty and "date" in eq_df.columns else date.today().isoformat())
+    )
+    start_dt = str(eq_df["date"].iloc[0]) if not eq_df.empty and "date" in eq_df.columns else last_dt
+    nifty_above_50 = bool(state.get("nifty_above_50", False))
+
+    open_raw = state.get("open_positions", [])
+    inv_ml = 0.0
+    inv_mom = 0.0
+    for p in open_raw:
+        slv = norm_sleeve(p.get("sleeve"))
+        mv = int(p.get("qty", 0)) * float(p.get("last_close", p.get("entry_px", 0.0)))
+        if slv == SLEEVE_ML:
+            inv_ml += mv
+        else:
+            inv_mom += mv
 
     nav_ml = cash_ml + inv_ml
     nav_mom = cash_mom + inv_mom
-    invested = inv_ml + inv_mom
     nav = nav_ml + nav_mom
+    invested = inv_ml + inv_mom
+    util_pct = round((invested / nav) * 100.0, 1) if nav > 0 else 0.0
 
-    total_ret = (nav / init_cap) - 1.0 if init_cap > 0 else 0.0
-    ml_ret = (nav_ml / init_ml) - 1.0 if init_ml > 0 else 0.0
-    mom_ret = (nav_mom / init_mom) - 1.0 if init_mom > 0 else 0.0
-    util = invested / nav if nav > 0 else 0.0
+    max_dd = 0.0
+    if not eq_df.empty and "nav" in eq_df.columns and len(eq_df) > 1:
+        nav_s = eq_df["nav"].astype(float)
+        max_dd = round(float((nav_s / nav_s.cummax() - 1.0).min() * 100.0), 2)
 
-    realized_pnl = sum(float(t.get("net_pnl", 0.0)) for t in ledger)
-    wins = [t for t in ledger if float(t.get("net_pnl", 0.0)) > 0]
-    losses = [t for t in ledger if float(t.get("net_pnl", 0.0)) < 0]
-    win_rate = len(wins) / len(ledger) if ledger else 0.0
-    gross_win = sum(float(t["net_pnl"]) for t in wins)
-    gross_loss = -sum(float(t["net_pnl"]) for t in losses)
-    pf = gross_win / gross_loss if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    # Optional read-only Shadow V4 reference
+    shadow_ref = None
+    sh_df = safe_read_df(SHADOW_V4_EQUITY)
+    if not sh_df.empty and "nav" in sh_df.columns:
+        shadow_ref = {
+            "nav": round(float(sh_df["nav"].iloc[-1]), 2),
+            "date": str(sh_df["date"].iloc[-1]) if "date" in sh_df.columns else "N/A",
+        }
 
-    top_watchlist = sorted(signals, key=lambda r: float(r.get("cs_rank", 999)))[:15]
+    # Closed trades array:
+    # [sleeve, symbol, qty, entry_date, exit_date, entry_px, exit_px, net_pnl, reason, days_held]
+    trades_list = []
+    today_exits = []
+    if not ledger_df.empty:
+        for r in ledger_df.itertuples(index=False):
+            slv = norm_sleeve(getattr(r, "sleeve", None))
+            epx = safe_float(getattr(r, "entry_px", 0.0), 0.0)
+            xpx = safe_float(getattr(r, "exit_px", 0.0), 0.0)
+            pnl = safe_float(getattr(r, "net_pnl", 0.0), 0.0)
+            xdate = str(getattr(r, "exit_date", ""))
+            rsn = str(getattr(r, "exit_reason", ""))
+            qty = int(getattr(r, "qty", 0) or 0)
+            days = int(getattr(r, "days_held", 0) or 0)
+            trades_list.append(
+                [slv, str(r.symbol), qty, str(r.entry_date), xdate, epx, xpx, pnl, rsn, days]
+            )
+            if xdate == last_dt:
+                nret = float(getattr(r, "net_ret", 0.0) or 0.0) * 100.0
+                today_exits.append(
+                    {
+                        "sleeve": slv,
+                        "symbol": str(r.symbol),
+                        "type": f"CLOSED ({rsn.upper()})",
+                        "qty": qty,
+                        "cmp": xpx,
+                        "note": f"Closed on {last_dt} | Net P&L: ₹{pnl:,.0f} ({nret:+.2f}%)",
+                    }
+                )
+
+    # Open positions + sell/risk alerts
+    open_list = []
+    sell_alerts = []
+    for p in open_raw:
+        slv = norm_sleeve(p.get("sleeve"))
+        epx = safe_float(p.get("entry_px"), 0.0)
+        lpx = safe_float(p.get("last_close"), epx)
+        qty = int(p.get("qty", 0))
+        bc = safe_float(p.get("buy_cost"), 0.0)
+        stop_px = safe_float(p.get("stop_px"), round(epx * 0.92, 2))
+        target_px = safe_float(p.get("target_px"), None)
+        if slv == SLEEVE_ML and target_px is None:
+            target_px = round(epx * 1.20, 2)
+        sma50_px = safe_float(p.get("last_sma50"), None)
+        mom_sc = safe_float(p.get("last_mom_score"), None)
+        days = int(p.get("days_held", 0) or 0)
+        below_streak = int(p.get("below_sma50_streak", 0) or 0)
+        exit_open = bool(p.get("exit_next_open", False))
+        exit_rsn = str(p.get("exit_reason") or "")
+
+        slv_nav = nav_ml if slv == SLEEVE_ML else nav_mom
+        wt_pct = round((qty * lpx / slv_nav) * 100.0, 1) if slv_nav > 0 else 0.0
+        u_ret = (lpx / epx - 1.0) if epx > 0 else 0.0
+        to_stop = (lpx / stop_px - 1.0) if (stop_px and stop_px > 0) else 9.0
+        to_target = (target_px / lpx - 1.0) if (target_px and lpx > 0) else None
+        to_sma50 = (lpx / sma50_px - 1.0) if (sma50_px and sma50_px > 0) else None
+
+        open_list.append(
+            {
+                "sleeve": slv,
+                "symbol": str(p.get("symbol", "")),
+                "sector": str(p.get("sector", "") or ""),
+                "entry_date": str(p.get("entry_date", "")),
+                "days_held": days,
+                "horizon": horizon if slv == SLEEVE_ML else None,
+                "qty": qty,
+                "entry_px": epx,
+                "last_px": lpx,
+                "buy_cost": bc,
+                "stop_px": stop_px,
+                "target_px": target_px,
+                "sma50": sma50_px,
+                "mom_score": mom_sc,
+                "below_sma50_streak": below_streak,
+                "sleeve_wt": wt_pct,
+                "exit_next_open": exit_open,
+                "exit_reason": exit_rsn,
+            }
+        )
+
+        if exit_open:
+            rsn_lbl = "SCOREFADE 45%" if exit_rsn == "score_fade_45" else "V4 50 DMA"
+            dma_txt = f"50 DMA ₹{sma50_px:.2f}" if sma50_px is not None else "50 DMA"
+            note_txt = (
+                f"Triggered ScoreFade 45% exit — sell at next session Open ({u_ret * 100:+.2f}%)"
+                if exit_rsn == "score_fade_45"
+                else f"Triggered 50-DMA exit ({dma_txt}) — sell at next session Open ({u_ret * 100:+.2f}%)"
+            )
+            sell_alerts.append(
+                {
+                    "sleeve": slv,
+                    "symbol": str(p.get("symbol", "")),
+                    "type": f"SELL NEXT OPEN ({rsn_lbl})",
+                    "qty": qty,
+                    "cmp": lpx,
+                    "note": note_txt,
+                }
+            )
+        elif slv == SLEEVE_MOM and below_streak >= 1:
+            dma_txt = f"₹{sma50_px:.2f}" if sma50_px is not None else "50 DMA"
+            sell_alerts.append(
+                {
+                    "sleeve": slv,
+                    "symbol": str(p.get("symbol", "")),
+                    "type": "DAY 1 < 50 DMA",
+                    "qty": qty,
+                    "cmp": lpx,
+                    "note": f"Day {below_streak} close below 50 DMA ({dma_txt}) — exits next open if < 50 DMA again",
+                }
+            )
+        elif slv == SLEEVE_ML and days >= horizon - 1:
+            sell_alerts.append(
+                {
+                    "sleeve": slv,
+                    "symbol": str(p.get("symbol", "")),
+                    "type": "TIME_EXIT_DUE",
+                    "qty": qty,
+                    "cmp": lpx,
+                    "note": f"Day {days}/{horizon} — exit at next session close if target/stop not hit",
+                }
+            )
+        elif to_stop <= 0.02:
+            sell_alerts.append(
+                {
+                    "sleeve": slv,
+                    "symbol": str(p.get("symbol", "")),
+                    "type": "NEAR_STOP",
+                    "qty": qty,
+                    "cmp": lpx,
+                    "note": f"Within {to_stop * 100:.1f}% of -8% stop — verify GTT at ₹{stop_px:.2f}",
+                }
+            )
+        elif to_target is not None and to_target <= 0.03:
+            sell_alerts.append(
+                {
+                    "sleeve": slv,
+                    "symbol": str(p.get("symbol", "")),
+                    "type": "NEAR_TARGET",
+                    "qty": qty,
+                    "cmp": lpx,
+                    "note": f"Within {to_target * 100:.1f}% of +20% target — verify GTT at ₹{target_px:.2f}",
+                }
+            )
+        elif slv == SLEEVE_MOM and to_sma50 is not None and to_sma50 <= 0.025:
+            sell_alerts.append(
+                {
+                    "sleeve": slv,
+                    "symbol": str(p.get("symbol", "")),
+                    "type": "NEAR_50DMA",
+                    "qty": qty,
+                    "cmp": lpx,
+                    "note": f"Within {to_sma50 * 100:.1f}% of 50 DMA (₹{sma50_px:.2f}) — watch close",
+                }
+            )
+
+    sell_alerts.extend(today_exits)
+
+    pending_buys = []
+    for o in state.get("pending_buys", []):
+        pending_buys.append(
+            {
+                "sleeve": norm_sleeve(o.get("sleeve")),
+                "symbol": str(o.get("symbol", "")),
+                "sector": str(o.get("sector", "") or ""),
+                "ref_close": safe_float(o.get("ref_close"), 0.0),
+                "est_qty": int(o.get("est_qty", 0) or 0),
+                "alloc_cash": safe_float(o.get("alloc_cash"), 0.0),
+                "score_label": str(o.get("score_label") or o.get("score") or ""),
+                "stop_ref": safe_float(o.get("stop_ref"), None),
+                "target_ref": safe_float(o.get("target_ref"), None),
+            }
+        )
+
+    top_watchlist = sorted(signals, key=lambda r: float(r.get("cs_rank") if r.get("cs_rank") is not None else 999))[:15]
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M IST")
 
     return {
         "meta": {
-            "as_of_date": last_dt,
+            "as_of": last_dt,
+            "start_date": start_dt,
             "generated_at": ist_now,
+            "initial_capital": round(init_cap, 2),
+            "initial_ml": round(init_ml, 2),
+            "initial_mom": round(init_mom, 2),
+            "nav": round(nav, 2),
+            "nav_ml": round(nav_ml, 2),
+            "nav_mom": round(nav_mom, 2),
+            "cash_ml": round(cash_ml, 2),
+            "cash_mom": round(cash_mom, 2),
+            "utilization_pct": util_pct,
+            "max_dd_pct": max_dd,
             "nifty_above_50": nifty_above_50,
             "ml_max_positions": ml_max_pos,
             "mom_max_positions": mom_max_pos,
@@ -247,476 +343,467 @@ def build_payload() -> dict:
                 "sma50_exit_days": sma50_exit_days,
                 "sma50_exit_buffer": sma50_exit_buffer,
             },
-        },
-        "summary": {
-            "initial_capital": round(init_cap, 2),
-            "nav": round(nav, 2),
-            "total_ret": round(total_ret, 4),
-            "nav_ml": round(nav_ml, 2),
-            "ml_ret": round(ml_ret, 4),
-            "open_ml": open_ml,
-            "ml_max_positions": ml_max_pos,
-            "nav_mom": round(nav_mom, 2),
-            "mom_ret": round(mom_ret, 4),
-            "open_mom": open_mom,
-            "mom_max_positions": mom_max_pos,
-            "cash": round(cash, 2),
-            "cash_ml": round(cash_ml, 2),
-            "cash_mom": round(cash_mom, 2),
-            "invested": round(invested, 2),
-            "utilization": round(util, 4),
-            "open_slots": len(live_rows),
-            "max_positions": ml_max_pos + mom_max_pos,
-            "unrealized_pnl": round(unrealized_pnl, 2),
-            "realized_pnl": round(realized_pnl, 2),
-            "closed_trades": len(ledger),
-            "win_rate": round(win_rate, 4),
-            "profit_factor": round(pf, 2),
+            "shadow_ref": shadow_ref,
         },
         "pending_buys": pending_buys,
         "sell_alerts": sell_alerts,
-        "live_positions": live_rows,
-        "closed_trades": list(reversed(ledger)),
-        "equity_curve": equity,
+        "trades": trades_list,
+        "open": open_list,
         "watchlist": top_watchlist,
     }
 
 
-def render_html(payload: dict) -> str:
-    data_json = json.dumps(payload).replace("</", "<\\/")
-    return f"""<!DOCTYPE html>
+HTML_TEMPLATE = r"""<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nifty 500 Dual-Sleeve Desk (V4 Final)</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.2/dist/chart.umd.min.js"></script>
-  <style>
-    :root {{
-      --bg: #0b0f17;
-      --card: #131a26;
-      --border: #222d40;
-      --text: #e6edf7;
-      --muted: #8b9bb4;
-      --green: #10b981;
-      --red: #ef4444;
-      --amber: #f59e0b;
-      --blue: #3b82f6;
-      --purple: #a855f7;
-    }}
-    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-    body {{
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      padding: 20px;
-      line-height: 1.45;
-    }}
-    .wrap {{ max-width: 1360px; margin: 0 auto; }}
-    header {{
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
-    }}
-    h1 {{ font-size: 1.45rem; font-weight: 700; letter-spacing: -0.02em; }}
-    .sub {{ color: var(--muted); font-size: 0.82rem; margin-top: 3px; }}
-    .pills {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }}
-    .pill {{
-      background: #1a2436; border: 1px solid var(--border); padding: 6px 12px;
-      border-radius: 999px; font-size: 0.78rem; color: var(--muted);
-    }}
-    .pill-bull {{ background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.35); color: var(--green); font-weight: 600; }}
-    .pill-bear {{ background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); color: var(--red); font-weight: 600; }}
-    .grid-kpi {{
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-      gap: 12px; margin-bottom: 20px;
-    }}
-    .kpi {{
-      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
-    }}
-    .kpi .label {{ color: var(--muted); font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }}
-    .kpi .val {{ font-size: 1.3rem; font-weight: 700; margin-top: 4px; }}
-    .kpi .meta {{ font-size: 0.78rem; color: var(--muted); margin-top: 2px; }}
-    .pos {{ color: var(--green); }}
-    .neg {{ color: var(--red); }}
-    .warn {{ color: var(--amber); }}
-    .card {{
-      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-      padding: 16px; margin-bottom: 18px;
-    }}
-    .card-head {{
-      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
-      gap: 10px; margin-bottom: 12px;
-    }}
-    .card h2 {{ font-size: 1.04rem; font-weight: 600; }}
-    .two-col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }}
-    @media (max-width: 960px) {{ .two-col {{ grid-template-columns: 1fr; }} }}
-    .tbl-wrap {{ overflow-x: auto; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 0.85rem; }}
-    th, td {{ padding: 9px 10px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }}
-    th:first-child, td:first-child, th.l, td.l {{ text-align: left; }}
-    th {{ color: var(--muted); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; }}
-    tbody tr:hover {{ background: rgba(255,255,255,0.025); }}
-    .badge {{
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
-    }}
-    .b-buy {{ background: rgba(16,185,129,0.16); color: var(--green); }}
-    .b-sell {{ background: rgba(239,68,68,0.16); color: var(--red); }}
-    .b-warn {{ background: rgba(245,158,11,0.16); color: var(--amber); }}
-    .b-ml {{ background: rgba(59,130,246,0.18); color: #60a5fa; }}
-    .b-mom {{ background: rgba(168,85,247,0.18); color: #c084fc; }}
-    .b-muted {{ background: rgba(139,155,180,0.16); color: var(--muted); }}
-    .empty {{ color: var(--muted); font-size: 0.88rem; padding: 14px 4px; }}
-    .tabs {{ display: flex; gap: 6px; }}
-    .tab {{
-      background: var(--bg); color: var(--muted); border: 1px solid var(--border);
-      border-radius: 7px; padding: 5px 10px; font-size: 0.78rem; cursor: pointer;
-    }}
-    .tab.active {{ background: #1e293b; color: var(--text); border-color: var(--blue); }}
-    .search {{
-      background: var(--bg); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 6px 10px; font-size: 0.84rem; width: 230px;
-    }}
-    .chart-box {{ position: relative; height: 280px; }}
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Dual-Sleeve V4 — Live Portfolio Console</title>
+<style>
+:root{
+  --bg:#ffffff;--surf:#ffffff;--fg:#2f3440;--mut:#737987;--line:#e6e8ec;--empty:#f0f1f3;
+  --acc:#1d5fd0;--up:#16803c;--dn:#d6402b;--warn:#b45309;
+  --g1:#bdebbd;--g2:#7fd87f;--g3:#2fbf3f;--r1:#ffc1bc;--r2:#ff7d78;--r3:#e91d12;
+  --pill-bg:#f3f4f6;--f:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  color-scheme:light;
+}
+@media(prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#15171c;--surf:#1a1d24;--fg:#e4e6eb;--mut:#969cab;--line:#2c3039;--empty:#252932;
+    --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;
+    --g1:#1f4a2c;--g2:#2c8044;--g3:#4cd46a;--r1:#58282a;--r2:#a63b37;--r3:#ff544a;
+    --pill-bg:#232732;color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#15171c;--surf:#1a1d24;--fg:#e4e6eb;--mut:#969cab;--line:#2c3039;--empty:#252932;
+  --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;
+  --g1:#1f4a2c;--g2:#2c8044;--g3:#4cd46a;--r1:#58282a;--r2:#a63b37;--r3:#ff544a;
+  --pill-bg:#232732;color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;background:var(--bg);color:var(--fg);font:13.5px/1.45 var(--f);
+  font-variant-numeric:tabular-nums;
+  padding-top:max(24px,env(safe-area-inset-top,0px));
+  padding-bottom:max(36px,env(safe-area-inset-bottom,0px));
+  padding-left:max(16px,env(safe-area-inset-left,0px));
+  padding-right:max(16px,env(safe-area-inset-right,0px));
+}
+main{max-width:1160px;margin:auto;display:flex;flex-direction:column;gap:22px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap}
+h1{font-size:21px;font-weight:600;margin:0 0 4px;letter-spacing:-.01em}
+h2{font-size:14.5px;font-weight:600;margin:0 0 10px}
+.mut{color:var(--mut)}.up{color:var(--up);font-weight:500}.dn{color:var(--dn);font-weight:500}.warn{color:var(--warn);font-weight:500}
+.notice{
+  font-size:12px;color:var(--mut);border:1px solid var(--line);border-left:3px solid var(--up);
+  border-radius:4px;padding:8px 12px;background:var(--surf);
+}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.controls{display:flex;flex-direction:column;gap:8px}
+button{
+  font:inherit;font-size:12.5px;color:var(--fg);background:none;
+  border:1px solid var(--line);border-radius:4px;padding:5px 11px;cursor:pointer;
+}
+button:hover{border-color:var(--mut)}
+button[aria-pressed="true"]{border-color:var(--acc);color:var(--acc);font-weight:600}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+.cards div{border:1px solid var(--line);border-radius:4px;padding:11px 13px;background:var(--surf)}
+.cards .lbl{font-size:11.5px;color:var(--mut);display:block}
+.cards b{display:block;font-size:18px;font-weight:600;margin-top:5px}
+.cards .sub{font-size:11px;color:var(--mut);display:block;margin-top:3px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:900px){.two{grid-template-columns:1fr}}
+.scroll{overflow-x:auto}
+#cal{display:flex;gap:9px;padding-bottom:4px;width:max-content}
+.m{display:grid;grid-template-rows:repeat(7,13px);grid-auto-flow:column;grid-auto-columns:13px;gap:3px}
+.c{width:13px;height:13px;background:var(--empty);border:0;padding:0;border-radius:1px}
+button.c{cursor:pointer}.c.x{visibility:hidden}.c.sel{outline:2px solid var(--acc)}
+.ml{font-size:11px;color:var(--mut);margin-top:6px;text-transform:uppercase}
+#info{min-height:1.4em;margin-top:8px;font-size:12.5px}
+table{border-collapse:collapse;width:100%;font-size:12px;white-space:nowrap}
+th,td{padding:7px 6px;text-align:right;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:500;font-size:11.5px}
+th:first-child,td:first-child,th.l,td.l{text-align:left}
+.pill{
+  display:inline-block;padding:1px 6px;border-radius:3px;font-size:11px;
+  font-weight:600;background:var(--pill-bg);border:1px solid var(--line);
+}
+.pill.mom{color:var(--up)}.pill.ml{color:var(--acc)}.pill.warn{color:var(--warn)}.pill.exit{color:var(--dn);margin-left:4px}
+.subline{display:block;font-size:10.5px;color:var(--mut);font-weight:400}
+.headrow{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.search{
+  font:inherit;font-size:12px;color:var(--fg);background:var(--surf);
+  border:1px solid var(--line);border-radius:4px;padding:4px 9px;width:210px;
+}
+</style>
 </head>
 <body>
-<div class="wrap">
+<main>
   <header>
     <div>
-      <h1>Nifty 500 Dual-Sleeve Desk (50% ML 22d + 50% Mom V4)</h1>
-      <div class="sub" id="subline">Loading...</div>
+      <h1>Nifty 500 Dual-Sleeve Desk — Live Console</h1>
+      <div class="mut" id="subtitle"></div>
     </div>
-    <div class="pills">
-      <div class="pill" id="regime-pill">Regime</div>
-      <div class="pill" id="gate-pill">Gate</div>
-    </div>
+    <button id="themeBtn" type="button">Dark mode</button>
   </header>
 
-  <section class="grid-kpi" id="kpi-grid"></section>
+  <div class="notice" id="regimeBanner"></div>
 
-  <div class="two-col">
-    <section class="card">
-      <div class="card-head">
-        <h2>What to BUY (Next Session Open)</h2>
-        <span class="badge b-buy" id="buy-count">0</span>
-      </div>
-      <div class="tbl-wrap" id="buy-container"></div>
+  <div class="controls">
+    <div class="bar" id="mode"></div>
+    <div class="bar" id="years"></div>
+    <div class="bar" id="sl"></div>
+  </div>
+
+  <div class="cards" id="cards"></div>
+
+  <div class="two">
+    <section>
+      <h2 id="bh">What to BUY (Next session open)</h2>
+      <div class="scroll"><table id="buys"></table></div>
     </section>
-
-    <section class="card">
-      <div class="card-head">
-        <h2>What to SELL / Exit Alerts</h2>
-        <span class="badge b-sell" id="sell-count">0</span>
-      </div>
-      <div class="tbl-wrap" id="sell-container"></div>
+    <section>
+      <h2 id="sh">What to SELL / Exit alerts</h2>
+      <div class="scroll"><table id="sells"></table></div>
     </section>
   </div>
 
-  <section class="card">
-    <div class="card-head">
-      <h2>Live Open Positions (CMP, Hard Stop &amp; Target / V4 50 DMA Trail)</h2>
-      <div class="tabs" id="live-tabs">
-        <button class="tab active" data-filter="ALL">All</button>
-        <button class="tab" data-filter="ML 22d">ML 22d</button>
-        <button class="tab" data-filter="Mom V4">Mom V4</button>
-      </div>
-    </div>
-    <div class="tbl-wrap" id="live-container"></div>
+  <section>
+    <h2 id="oh"></h2>
+    <div class="scroll"><table id="op"></table></div>
   </section>
 
-  <section class="card">
-    <div class="card-head">
-      <h2>Portfolio Equity Curve (Combined &amp; Sleeves MTM NAV)</h2>
-    </div>
-    <div class="chart-box"><canvas id="eqChart"></canvas></div>
+  <section>
+    <h2 id="ct"></h2>
+    <div class="scroll"><div id="cal"></div></div>
+    <div id="info" class="mut" aria-live="polite"></div>
   </section>
 
-  <section class="card">
-    <div class="card-head">
-      <h2>Previous Closed Trades</h2>
-      <input class="search" id="trade-search" type="text" placeholder="Filter symbol, sleeve, or reason..." />
-    </div>
-    <div class="tbl-wrap" id="closed-container"></div>
+  <section>
+    <h2>Month wise, quarter wise and year wise</h2>
+    <div class="bar" id="qv" style="margin-bottom:10px"></div>
+    <div class="scroll"><table id="mat"></table></div>
   </section>
 
-  <section class="card">
-    <div class="card-head">
-      <h2>Top 15 ML Watchlist (Latest Close)</h2>
+  <section>
+    <div class="headrow">
+      <h2 id="tt" style="margin:0"></h2>
+      <input class="search" id="trSearch" type="text" placeholder="Filter symbol or reason..." />
     </div>
-    <div class="tbl-wrap" id="watch-container"></div>
+    <div class="scroll"><table id="tr"></table></div>
   </section>
-</div>
+
+  <section>
+    <h2>Top 15 ML Watchlist (Latest close)</h2>
+    <div class="scroll"><table id="wl"></table></div>
+  </section>
+</main>
 
 <script>
-const DATA = {data_json};
-const inr = new Intl.NumberFormat('en-IN', {{ style: 'currency', currency: 'INR', maximumFractionDigits: 0 }});
-const num2 = v => Number(v ?? 0).toFixed(2);
-const pct = (v, sign=false) => {{
-  const n = Number(v ?? 0) * 100;
-  return (sign && n > 0 ? '+' : '') + n.toFixed(2) + '%';
-}};
-const cls = v => Number(v) > 0 ? 'pos' : (Number(v) < 0 ? 'neg' : '');
-const slvBadge = s => `<span class="badge ${{s === 'ML 22d' ? 'b-ml' : 'b-mom'}}">${{s}}</span>`;
-
-const S = DATA.summary;
+const DATA = __PAYLOAD_JSON__;
+const T = DATA.trades;
+const O = DATA.open;
 const M = DATA.meta;
+const BUYS = DATA.pending_buys || [];
+const SELLS = DATA.sell_alerts || [];
+const WL = DATA.watchlist || [];
+const MN = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
 
-document.getElementById('subline').textContent =
-  `Data as of ${{M.as_of_date}} • Updated ${{M.generated_at}}`;
+let fy = true, yr = null, sl = "All", day = null, mon = null, qm = false, qSearch = "";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+const inr = v => (v < 0 ? "-" : "") + "₹" + Math.abs(v).toLocaleString("en-IN", {maximumFractionDigits: 0});
+const px = v => v === null || v === undefined ? "–" : "₹" + Number(v).toLocaleString("en-IN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const col = v => `<span class="${v < 0 ? 'dn' : 'up'}">${inr(v)}</span>`;
+const colPct = v => `<span class="${v < 0 ? 'dn' : 'up'}">${v >= 0 ? '+' : ''}${v.toFixed(2)}%</span>`;
+const yOf = d => { const y = +d.slice(0,4), m = +d.slice(5,7); return fy && m < 4 ? y - 1 : y; };
+const yl = y => fy ? `FY ${y}-${String(y+1).slice(2)}` : String(y);
+const sumPnl = a => a.reduce((s, t) => s + t[7], 0);
+const nice = d => d && d.length >= 10 ? `${+d.slice(8,10)} ${MN[+d.slice(5,7)-1]} ${d.slice(0,4)}` : (d || "–");
 
-const rPill = document.getElementById('regime-pill');
-rPill.textContent = M.nifty_above_50 ? 'Nifty > 50 DMA: BULLISH' : 'Nifty < 50 DMA: DEFENSIVE';
-rPill.className = `pill ${{M.nifty_above_50 ? 'pill-bull' : 'pill-bear'}}`;
+function initTheme(){
+  const btn = $("themeBtn");
+  const curDark = () => {
+    const dt = document.documentElement.getAttribute("data-theme");
+    if(dt) return dt === "dark";
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  };
+  const sync = () => { btn.textContent = curDark() ? "Light mode" : "Dark mode"; };
+  btn.onclick = () => {
+    document.documentElement.setAttribute("data-theme", curDark() ? "light" : "dark");
+    sync();
+  };
+  sync();
+}
 
-document.getElementById('gate-pill').textContent =
-  `ML 22d: p>=${{(M.gate.p_hit*100).toFixed(0)}}%, MAE>=${{(M.gate.pred_mae*100).toFixed(1)}}% | Mom V4: 10 Slots, ${{M.gate.sma50_exit_days}}d/-${{(M.gate.sma50_exit_buffer*100).toFixed(0)}}% 50DMA`;
+function btns(id, items, cur, fn){
+  $(id).innerHTML = "";
+  for(const [v, l] of items){
+    const b = document.createElement("button");
+    b.textContent = l;
+    b.setAttribute("aria-pressed", v === cur);
+    b.onclick = () => { fn(v); render(); };
+    $(id).append(b);
+  }
+}
 
-const kpis = [
-  {{ label: 'Combined NAV', val: inr.format(S.nav), meta: `Total: ${{pct(S.total_ret, true)}} (Start ${{inr.format(S.initial_capital)}})`, c: cls(S.total_ret) }},
-  {{ label: 'Sleeve A: ML 22d', val: inr.format(S.nav_ml), meta: `${{pct(S.ml_ret, true)}} • ${{S.open_ml}}/${{S.ml_max_positions}} slots`, c: cls(S.ml_ret) }},
-  {{ label: 'Sleeve B: Mom V4', val: inr.format(S.nav_mom), meta: `${{pct(S.mom_ret, true)}} • ${{S.open_mom}}/${{S.mom_max_positions}} slots`, c: cls(S.mom_ret) }},
-  {{ label: 'Unrealized P&L', val: inr.format(S.unrealized_pnl), meta: `${{S.open_slots}}/${{S.max_positions}} total open`, c: cls(S.unrealized_pnl) }},
-  {{ label: 'Realized P&L', val: inr.format(S.realized_pnl), meta: `${{S.closed_trades}} closed • WR ${{(S.win_rate*100).toFixed(1)}}% • PF ${{S.profit_factor.toFixed(2)}}`, c: cls(S.realized_pnl) }},
-  {{ label: 'Invested / Cash', val: inr.format(S.invested), meta: `Util ${{(S.utilization*100).toFixed(1)}}% • Cash ${{inr.format(S.cash)}}`, c: '' }},
-];
-document.getElementById('kpi-grid').innerHTML = kpis.map(k => `
-  <div class="kpi">
-    <div class="label">${{k.label}}</div>
-    <div class="val ${{k.c}}">${{k.val}}</div>
-    <div class="meta">${{k.meta}}</div>
-  </div>
-`).join('');
+function statusPill(o){
+  if(o.sleeve === "ML 22d"){
+    return `<span class="pill ml">ML Day ${o.days_held}/${o.horizon || 22}</span>`;
+  }
+  if(o.below_sma50_streak >= 1 && !o.exit_next_open){
+    return `<span class="pill warn">Day ${o.below_sma50_streak} &lt; 50 DMA</span>`;
+  }
+  return `<span class="pill mom">50 DMA + SF45</span>`;
+}
 
-document.getElementById('buy-count').textContent = `${{DATA.pending_buys.length}} BUY`;
-if (!DATA.pending_buys.length) {{
-  document.getElementById('buy-container').innerHTML =
-    '<div class="empty">No BUY orders queued for next morning. Park free cash in liquid ETF.</div>';
-}} else {{
-  document.getElementById('buy-container').innerHTML = `
-    <table>
-      <thead><tr><th class="l">Sleeve</th><th class="l">Symbol</th><th>Qty</th><th>CMP (₹)</th><th>Target / Trail</th><th>Stop (-8%)</th><th>Alloc</th><th class="l">Signal</th></tr></thead>
-      <tbody>
-        ${{DATA.pending_buys.map(b => `
-          <tr>
-            <td class="l">${{slvBadge(b.sleeve || 'ML 22d')}}</td>
-            <td class="l"><strong>${{b.symbol}}</strong><br><span class="sub">${{b.sector}}</span></td>
-            <td>${{b.est_qty}}</td>
-            <td>${{num2(b.ref_close)}}</td>
-            <td class="pos">${{b.target_ref != null ? num2(b.target_ref) : '2d/-2% 50 DMA'}}</td>
-            <td class="neg">${{num2(b.stop_ref)}}</td>
-            <td>${{inr.format(b.alloc_cash)}}</td>
-            <td class="l">${{b.score_label || ''}}</td>
-          </tr>`).join('')}}
-      </tbody>
-    </table>`;
-}}
+function stopCell(o){
+  if(o.sleeve === "ML 22d"){
+    return `${px(o.stop_px)}<span class="subline">-8% Hard SL</span>`;
+  }
+  const s50 = o.sma50 !== null ? `50D ${px(o.sma50)}` : "50 DMA";
+  return `${px(o.stop_px)}<span class="subline">-8% SL · ${s50}</span>`;
+}
 
-document.getElementById('sell-count').textContent = `${{DATA.sell_alerts.length}} ALERTS`;
-if (!DATA.sell_alerts.length) {{
-  document.getElementById('sell-container').innerHTML =
-    '<div class="empty">No immediate sell alerts. Maintain active -8% GTT Stops &amp; +20% Targets below.</div>';
-}} else {{
-  document.getElementById('sell-container').innerHTML = `
-    <table>
-      <thead><tr><th class="l">Sleeve</th><th class="l">Symbol</th><th class="l">Status</th><th>Qty</th><th>CMP (₹)</th><th class="l">Action Note</th></tr></thead>
-      <tbody>
-        ${{DATA.sell_alerts.map(a => {{
-          const t = String(a.type || '');
-          const bCls = t.includes('TARGET') ? 'b-buy' : ((t.includes('SELL') || t.includes('STOP')) ? 'b-sell' : 'b-warn');
-          return `
-            <tr>
-              <td class="l">${{slvBadge(a.sleeve || 'ML 22d')}}</td>
-              <td class="l"><strong>${{a.symbol}}</strong></td>
-              <td class="l"><span class="badge ${{bCls}}">${{t}}</span></td>
-              <td>${{a.qty}}</td>
-              <td>${{num2(a.cmp)}}</td>
-              <td class="l">${{a.note}}</td>
-            </tr>`;
-        }}).join('')}}
-      </tbody>
-    </table>`;
-}}
+function targetCell(o){
+  if(o.sleeve === "ML 22d"){
+    return `${px(o.target_px)}<span class="subline">+20% Target</span>`;
+  }
+  const sc = o.mom_score !== null ? `Mom ${o.mom_score.toFixed(2)}` : "ScoreFade 45%";
+  return `ScoreFade 45%<span class="subline">${sc} · Uncapped</span>`;
+}
 
-let activeSleeve = 'ALL';
-function renderLive() {{
-  const rows = DATA.live_positions.filter(p => activeSleeve === 'ALL' || p.sleeve === activeSleeve);
-  if (!rows.length) {{
-    document.getElementById('live-container').innerHTML = '<div class="empty">No open positions in this view.</div>';
+function renderOrdersAndAlerts(){
+  const bRows = BUYS.filter(b => sl === "All" || b.sleeve === sl).map(b => {
+    const slStr = b.stop_ref ? px(b.stop_ref) : (b.ref_close ? px(b.ref_close * 0.92) : "–");
+    const tgtStr = b.target_ref ? px(b.target_ref) : "50 DMA / SF45";
+    return `<tr>
+      <td class="l"><b>${esc(b.symbol)}</b><span class="subline">${esc(b.sleeve)}</span></td>
+      <td>~${b.est_qty}</td>
+      <td>${px(b.ref_close)}</td>
+      <td class="dn">${slStr}</td>
+      <td class="up">${tgtStr}</td>
+      <td>${inr(b.alloc_cash)}</td>
+    </tr>`;
+  });
+  $("bh").textContent = `What to BUY — Next session open (${bRows.length})`;
+  $("buys").innerHTML = "<tr><th class='l'>Symbol</th><th>Qty</th><th>CMP</th><th>Stop</th><th>Target / Trail</th><th>Alloc</th></tr>"
+    + (bRows.length ? bRows.join("") : `<tr><td colspan="6" class="l mut">No BUY orders queued for next morning.</td></tr>`);
+
+  const sRows = SELLS.filter(a => sl === "All" || a.sleeve === sl).map(a => {
+    const t = String(a.type || "");
+    const cCls = t.includes("TARGET") ? "up" : ((t.includes("SELL") || t.includes("STOP")) ? "dn" : "warn");
+    return `<tr>
+      <td class="l"><b>${esc(a.symbol)}</b><span class="subline">${esc(a.sleeve)}</span></td>
+      <td class="l"><span class="${cCls}">${esc(t)}</span></td>
+      <td>${a.qty}</td>
+      <td>${px(a.cmp)}</td>
+      <td class="l">${esc(a.note)}</td>
+    </tr>`;
+  });
+  $("sh").textContent = `What to SELL / Exit alerts (${sRows.length})`;
+  $("sells").innerHTML = "<tr><th class='l'>Symbol</th><th class='l'>Status</th><th>Qty</th><th>CMP</th><th class='l'>Action note</th></tr>"
+    + (sRows.length ? sRows.join("") : `<tr><td colspan="5" class="l mut">No immediate sell alerts. Maintain -8% GTT stops.</td></tr>`);
+}
+
+function renderWatchlist(){
+  if(!WL.length){
+    $("wl").innerHTML = `<tr><td class="l mut">No latest_signals.csv found.</td></tr>`;
     return;
-  }}
-  document.getElementById('live-container').innerHTML = `
-    <table>
-      <thead>
-        <tr>
-          <th class="l">Sleeve</th><th class="l">Symbol</th><th>Entry Date</th><th>Days</th><th>Qty</th>
-          <th>Entry (₹)</th><th>CMP (₹)</th><th>P&amp;L (₹)</th><th>P&amp;L %</th><th>Hard Stop (₹)</th><th>Target / V4 50 DMA</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${{rows.map(p => {{
-          const daysTxt = p.horizon ? `${{p.days_held}}/${{p.horizon}}` : `${{p.days_held}}d`;
-          let trailCell = '—';
-          if (p.target_px != null) {{
-            trailCell = `<span class="pos">Tgt ${{num2(p.target_px)}}</span> <span class="sub">(+${{(p.to_target_pct*100).toFixed(1)}}%)</span>`;
-          }} else if (p.last_sma50 != null) {{
-            const dist = (p.to_sma50_pct * 100).toFixed(1);
-            if (p.exit_next_open) {{
-              trailCell = `<span class="badge b-sell">EXIT &lt; 50D (${{num2(p.last_sma50)}})</span>`;
-            }} else if ((p.below_sma50_streak || 0) >= 1) {{
-              trailCell = `<span class="badge b-warn">DAY 1 &lt; 50D (${{num2(p.last_sma50)}})</span>`;
-            }} else {{
-              trailCell = `50D ${{num2(p.last_sma50)}} <span class="sub">(${{dist >= 0 ? '+' : ''}}${{dist}}%)</span>`;
-            }}
-          }}
-          return `
-            <tr>
-              <td class="l">${{slvBadge(p.sleeve)}}</td>
-              <td class="l"><strong>${{p.symbol}}</strong><br><span class="sub">${{p.sector}}</span></td>
-              <td>${{p.entry_date}}</td>
-              <td>${{daysTxt}}</td>
-              <td>${{p.qty}}</td>
-              <td>${{num2(p.entry_px)}}</td>
-              <td><strong>${{num2(p.cmp)}}</strong></td>
-              <td class="${{cls(p.unrealized_pnl)}}">${{inr.format(p.unrealized_pnl)}}</td>
-              <td class="${{cls(p.unrealized_ret)}}">${{pct(p.unrealized_ret, true)}}</td>
-              <td class="neg">${{num2(p.stop_px)}} <span class="sub">(-${{(p.to_stop_pct*100).toFixed(1)}}%)</span></td>
-              <td>${{trailCell}}</td>
-            </tr>`;
-        }}).join('')}}
-      </tbody>
-    </table>`;
-}}
-renderLive();
-document.querySelectorAll('#live-tabs .tab').forEach(btn => {{
-  btn.addEventListener('click', () => {{
-    document.querySelectorAll('#live-tabs .tab').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    activeSleeve = btn.dataset.filter;
-    renderLive();
-  }});
-}});
+  }
+  const maeLim = M.gate ? M.gate.pred_mae : -0.095;
+  $("wl").innerHTML = "<tr><th>Rank</th><th class='l'>Symbol</th><th class='l'>Action</th><th>CMP</th><th>p_hit</th><th>Pred MAE</th><th>Net EV</th><th>20d TO (₹ Cr)</th></tr>"
+    + WL.map(w => {
+      const act = String(w.action || "");
+      const aCls = act === "BUY_NEXT_OPEN" ? "up" : "mut";
+      const ph = w.p_hit != null ? (Number(w.p_hit) * 100).toFixed(1) + "%" : "–";
+      const mae = w.pred_mae != null ? (Number(w.pred_mae) * 100).toFixed(1) + "%" : "–";
+      const maeCls = w.pred_mae != null && Number(w.pred_mae) < maeLim ? "dn" : "";
+      const ev = w.ev_score != null ? (Number(w.ev_score) * 100).toFixed(2) + "%" : "–";
+      const evCls = w.ev_score != null ? (Number(w.ev_score) > 0 ? "up" : "dn") : "";
+      const to = w.med_to_20_cr != null && !isNaN(w.med_to_20_cr) ? Number(w.med_to_20_cr).toFixed(1) : "–";
+      return `<tr>
+        <td>${w.cs_rank ?? "–"}</td>
+        <td class="l"><b>${esc(w.symbol)}</b></td>
+        <td class="l"><span class="${aCls}">${esc(act)}</span></td>
+        <td>${px(w.ref_close)}</td>
+        <td>${ph}</td>
+        <td class="${maeCls}">${mae}</td>
+        <td class="${evCls}">${ev}</td>
+        <td>${to}</td>
+      </tr>`;
+    }).join("");
+}
 
-const datasets = [
-  {{
-    label: 'Combined NAV (₹)',
-    data: DATA.equity_curve.map(r => r.nav),
-    borderColor: '#10b981',
-    backgroundColor: 'rgba(16,185,129,0.10)',
-    borderWidth: 2.2,
-    pointRadius: DATA.equity_curve.length < 20 ? 3 : 0,
-    fill: true,
-    tension: 0.15
-  }}
-];
-if (DATA.equity_curve.length && DATA.equity_curve[0].nav_ml != null) {{
-  datasets.push({{
-    label: 'Sleeve A: ML 22d (₹)',
-    data: DATA.equity_curve.map(r => r.nav_ml),
-    borderColor: '#3b82f6',
-    borderDash: [5, 4],
-    borderWidth: 1.6,
-    pointRadius: 0,
-    fill: false,
-    tension: 0.15
-  }});
-  datasets.push({{
-    label: 'Sleeve B: Mom V4 (₹)',
-    data: DATA.equity_curve.map(r => r.nav_mom),
-    borderColor: '#a855f7',
-    borderDash: [5, 4],
-    borderWidth: 1.6,
-    pointRadius: 0,
-    fill: false,
-    tension: 0.15
-  }});
-}}
-new Chart(document.getElementById('eqChart'), {{
-  type: 'line',
-  data: {{
-    labels: DATA.equity_curve.map(r => r.date),
-    datasets
-  }},
-  options: {{
-    responsive: true,
-    maintainAspectRatio: false,
-    plugins: {{
-      legend: {{ labels: {{ color: '#cbd5e1', boxWidth: 14 }} }}
-    }},
-    scales: {{
-      x: {{ ticks: {{ color: '#8b9bb4', maxTicksLimit: 10 }}, grid: {{ color: 'rgba(255,255,255,0.04)' }} }},
-      y: {{ ticks: {{ color: '#8b9bb4', callback: v => inr.format(v) }}, grid: {{ color: 'rgba(255,255,255,0.06)' }} }}
-    }}
-  }}
-}});
+function render(){
+  $("subtitle").textContent = `50% ML 22d (${M.ml_max_positions} slots) + 50% Mom V4 (${M.mom_max_positions} slots, 50-DMA & ScoreFade 45%) • As of ${nice(M.as_of)} • Updated ${M.generated_at}`;
+  const regHtml = M.nifty_above_50
+    ? `<span class="up">BULLISH (Nifty &gt; 50 DMA)</span>`
+    : `<span class="dn">DEFENSIVE (Nifty &lt; 50 DMA)</span>`;
+  const gateTxt = `ML gate: p&ge;${(M.gate.p_hit*100).toFixed(0)}%, MAE&ge;${(M.gate.pred_mae*100).toFixed(1)}%`;
+  const shTxt = M.shadow_ref
+    ? ` &nbsp;|&nbsp; Parallel Shadow V4 (2Stg_Cap20): <b>${inr(M.shadow_ref.nav)}</b> (${nice(M.shadow_ref.date)})`
+    : "";
+  $("regimeBanner").innerHTML = `<b>Regime:</b> ${regHtml} &nbsp;|&nbsp; ${gateTxt}${shTxt}`;
 
-function renderClosed(filter='') {{
-  const q = filter.trim().toLowerCase();
-  const rows = DATA.closed_trades.filter(t =>
-    !q ||
-    String(t.symbol).toLowerCase().includes(q) ||
-    String(t.sleeve || '').toLowerCase().includes(q) ||
-    String(t.exit_reason || '').toLowerCase().includes(q)
-  );
-  if (!rows.length) {{
-    document.getElementById('closed-container').innerHTML = '<div class="empty">No closed trades recorded yet.</div>';
-    return;
-  }}
-  document.getElementById('closed-container').innerHTML = `
-    <table>
-      <thead>
-        <tr>
-          <th class="l">Sleeve</th><th class="l">Symbol</th><th>Entry Date</th><th>Exit Date</th><th>Days</th>
-          <th>Qty</th><th>Entry (₹)</th><th>Exit (₹)</th><th class="l">Reason</th><th>Net Ret</th><th>Net P&amp;L (₹)</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${{rows.map(t => {{
-          const rsn = String(t.exit_reason || '').toUpperCase();
-          const bCls = rsn.includes('TARGET') ? 'b-buy' : (rsn.includes('STOP') ? 'b-sell' : (rsn.includes('SMA50') ? 'b-mom' : 'b-muted'));
-          return `
-            <tr>
-              <td class="l">${{slvBadge(t.sleeve || 'ML 22d')}}</td>
-              <td class="l"><strong>${{t.symbol}}</strong></td>
-              <td>${{t.entry_date}}</td>
-              <td>${{t.exit_date}}</td>
-              <td>${{t.days_held}}</td>
-              <td>${{t.qty}}</td>
-              <td>${{num2(t.entry_px)}}</td>
-              <td>${{num2(t.exit_px)}}</td>
-              <td class="l"><span class="badge ${{bCls}}">${{rsn}}</span></td>
-              <td class="${{cls(t.net_ret)}}">${{pct(t.net_ret, true)}}</td>
-              <td class="${{cls(t.net_pnl)}}">${{inr.format(t.net_pnl)}}</td>
-            </tr>`;
-        }}).join('')}}
-      </tbody>
-    </table>`;
-}}
-renderClosed();
-document.getElementById('trade-search').addEventListener('input', e => renderClosed(e.target.value));
+  const all = T.filter(t => sl === "All" || t[0] === sl);
+  const ysSet = new Set(T.map(t => yOf(t[4])));
+  ysSet.add(yOf(M.as_of));
+  const ys = [...ysSet].sort((a,b) => a - b);
+  if(!ys.includes(yr)) yr = ys.at(-1);
 
-if (!DATA.watchlist.length) {{
-  document.getElementById('watch-container').innerHTML = '<div class="empty">No latest_signals.csv found.</div>';
-}} else {{
-  document.getElementById('watch-container').innerHTML = `
-    <table>
-      <thead>
-        <tr><th>Rank</th><th class="l">Symbol</th><th class="l">Action</th><th>CMP (₹)</th><th>p_hit</th><th>Pred MAE</th><th>Net EV</th><th>20d TO (₹ Cr)</th></tr>
-      </thead>
-      <tbody>
-        ${{DATA.watchlist.map(w => `
-          <tr>
-            <td>${{w.cs_rank}}</td>
-            <td class="l"><strong>${{w.symbol}}</strong></td>
-            <td class="l"><span class="badge ${{w.action === 'BUY_NEXT_OPEN' ? 'b-buy' : 'b-muted'}}">${{w.action}}</span></td>
-            <td>${{num2(w.ref_close)}}</td>
-            <td>${{pct(w.p_hit)}}</td>
-            <td class="${{Number(w.pred_mae) < M.gate.pred_mae ? 'neg' : ''}}">${{pct(w.pred_mae)}}</td>
-            <td class="${{cls(w.ev_score)}}">${{pct(w.ev_score, true)}}</td>
-            <td>${{w.med_to_20_cr != null && !isNaN(w.med_to_20_cr) ? Number(w.med_to_20_cr).toFixed(1) : '—'}}</td>
-          </tr>`).join('')}}
-      </tbody>
-    </table>`;
-}}
+  btns("mode", [[true,"Financial year (Apr–Mar)"],[false,"Calendar year"]], fy, v => { fy = v; yr = day = mon = null; });
+  btns("years", ys.map(y => [y, yl(y)]), yr, v => { yr = v; day = mon = null; });
+  btns("sl", [["All","All strategies"],["ML 22d","ML 22d"],["Mom V4","Mom V4"]], sl, v => { sl = v; day = mon = null; });
+  btns("qv", [[false,"Monthly"],[true,"Quarterly"]], qm, v => { qm = v; mon = null; });
+
+  const oo = O.filter(o => sl === "All" || o.sleeve === sl);
+  const unrealOf = o => (o.last_px - o.entry_px) * o.qty - o.buy_cost;
+  const U = oo.reduce((s, o) => s + unrealOf(o), 0);
+
+  const cur = all.filter(t => yOf(t[4]) === yr);
+  const D = {};
+  cur.forEach(t => D[t[4]] = (D[t[4]] || 0) + t[7]);
+  const dv = Object.values(D), wDays = dv.filter(v => v > 0).length;
+  const cost = cur.reduce((s, t) => s + ((t[6] - t[5]) * t[2] - t[7]), 0);
+  const totRetPct = M.initial_capital > 0 ? ((M.nav / M.initial_capital) - 1) * 100 : 0;
+
+  const card = (l, v, sub="") => `<div><span class="lbl">${l}</span><b>${v}</b>${sub ? `<span class="sub">${sub}</span>` : ""}</div>`;
+  $("cards").innerHTML =
+    card("Portfolio NAV", col(M.nav), `${totRetPct >= 0 ? "+" : ""}${totRetPct.toFixed(2)}% · DD ${M.max_dd_pct.toFixed(2)}%`)
+    + card("Net realised, " + yl(yr), col(sumPnl(cur)), `Costs: ${inr(cost)}`)
+    + card("All years realised", col(sumPnl(all)), `Cash: ${inr(M.cash_ml + M.cash_mom)}`)
+    + card("Unrealised, open", col(U), `${oo.length} open · Util ${M.utilization_pct.toFixed(1)}%`)
+    + card("Total incl. unrealised", col(sumPnl(all) + U), `ML ${inr(M.nav_ml)} · Mom ${inr(M.nav_mom)}`)
+    + card("Trades won", `${cur.filter(t => t[7] > 0).length} of ${cur.length}`, `Green/red days: ${wDays} / ${dv.length - wDays}`)
+    + card("Best / worst exit day", dv.length ? `${col(Math.max(...dv))}` : "–", dv.length ? `Worst: ${inr(Math.min(...dv))}` : "No exits in period");
+
+  renderOrdersAndAlerts();
+
+  // Open Positions Table
+  $("oh").textContent = `Open positions, unrealised as of ${nice(M.as_of)} (${oo.length})`;
+  const openRows = oo.slice().sort((a,b) => unrealOf(b) - unrealOf(a)).map(o => {
+    const upnl = unrealOf(o);
+    const rpct = o.entry_px > 0 ? ((o.last_px / o.entry_px) - 1) * 100 : 0;
+    const flag = o.exit_next_open ? `<span class="pill exit">EXIT OPEN</span>` : "";
+    return `<tr>
+      <td class="l"><b>${esc(o.symbol)}</b>${flag}</td>
+      <td class="l">${esc(o.sleeve)}</td>
+      <td class="l">${statusPill(o)}</td>
+      <td class="l">${nice(o.entry_date)}</td>
+      <td>${o.qty}</td>
+      <td>${px(o.entry_px)}</td>
+      <td>${px(o.last_px)}</td>
+      <td>${stopCell(o)}</td>
+      <td>${targetCell(o)}</td>
+      <td>${o.sleeve_wt.toFixed(1)}%</td>
+      <td>${colPct(rpct)}</td>
+      <td>${col(upnl)}</td>
+    </tr>`;
+  });
+  $("op").innerHTML =
+    "<tr><th class='l'>Symbol</th><th class='l'>Strategy</th><th class='l'>Status</th><th class='l'>Entry date</th><th>Qty</th><th>Entry</th><th>Last close</th><th>Stop loss / 50 DMA</th><th>Target / Exit rule</th><th>Sleeve wt</th><th>Return</th><th>Unrealised P&L</th></tr>"
+    + (openRows.length ? openRows.join("") + `<tr><td class="l"><b>Total</b></td><td colspan="10"></td><td><b>${col(U)}</b></td></tr>`
+                       : `<tr><td colspan="12" class="l mut">No open positions.</td></tr>`);
+
+  // Daily Realised P&L Heatmap Calendar
+  const abs = Object.values(D).map(Math.abs).sort((a,b) => a - b);
+  const q = p => abs.length ? abs[Math.floor(p * (abs.length - 1))] : 0;
+  const lo = q(0.5), hi = q(0.85);
+  $("ct").textContent = "Day wise realised P&L, " + yl(yr);
+  $("cal").innerHTML = "";
+  for(let i = 0; i < 12; i++){
+    const m = (fy ? i + 3 : i) % 12;
+    const y = fy && i > 8 ? yr + 1 : yr;
+    const wrap = document.createElement("div");
+    const g = document.createElement("div");
+    g.className = "m";
+    const off = (new Date(y, m, 1).getDay() + 6) % 7;
+    const n = new Date(y, m + 1, 0).getDate();
+    for(let k = 0; k < off; k++) g.insertAdjacentHTML("beforeend", '<span class="c x"></span>');
+    for(let d = 1; d <= n; d++){
+      const key = `${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+      const v = D[key];
+      const c = document.createElement(v === undefined ? "span" : "button");
+      c.className = "c" + (day === key ? " sel" : "");
+      if(v !== undefined){
+        const a = Math.abs(v);
+        c.style.background = `var(--${v < 0 ? 'r' : 'g'}${a > hi ? 3 : a > lo ? 2 : 1})`;
+        const txt = `${nice(key)}: ${inr(v)}`;
+        c.title = txt;
+        c.setAttribute("aria-label", txt);
+        c.onclick = () => { day = key; mon = null; render(); };
+      }
+      g.append(c);
+    }
+    const l = document.createElement("div");
+    l.className = "ml";
+    l.textContent = `${MN[m]} ${String(y).slice(2)}`;
+    wrap.append(g, l);
+    $("cal").append(wrap);
+  }
+  $("info").innerHTML = day && D[day] !== undefined
+    ? `${nice(day)}: ${col(D[day])}`
+    : "Tap a coloured day to see its closed trades. Darker means a larger amount. Grey days had no exits.";
+
+  // Month-wise / Quarter-wise / Year-wise Matrix
+  const order = [...Array(12).keys()].map(i => fy ? (i + 3) % 12 : i);
+  const groups = qm ? [0,1,2,3].map(i => order.slice(i*3, i*3+3)) : order.map(m => [m]);
+  $("mat").innerHTML =
+    "<tr><th class='l'>Year</th>"
+    + groups.map((g,i) => `<th>${qm ? `Q${i+1} ${MN[g[0]]}–${MN[g[2]]}` : MN[g[0]]}</th>`).join("")
+    + "<th>Closed total</th><th>Open (unrealised)</th><th>Total incl. open</th></tr>"
+    + ys.map(y => {
+      const a = all.filter(t => yOf(t[4]) === y);
+      return `<tr><td class="l">${yl(y)}</td>`
+        + groups.map(g => {
+          const b = a.filter(t => g.includes(+t[4].slice(5,7) - 1));
+          return `<td>${b.length ? `<button data-y="${y}" data-g="${g.join(",")}" style="border:0;padding:0">${col(sumPnl(b))}</button>` : '<span class="mut">–</span>'}</td>`;
+        }).join("")
+        + `<td><b>${col(sumPnl(a))}</b></td>`
+        + `<td>${y === ys.at(-1) && oo.length ? col(U) : '<span class="mut">–</span>'}</td>`
+        + `<td><b>${col(sumPnl(a) + (y === ys.at(-1) ? U : 0))}</b></td></tr>`;
+    }).join("");
+  $("mat").querySelectorAll("button").forEach(b => {
+    b.onclick = () => {
+      yr = +b.dataset.y;
+      mon = b.dataset.g.split(",").map(Number);
+      day = null;
+      render();
+      $("tt").scrollIntoView({behavior: "smooth"});
+    };
+  });
+
+  // Closed Trades Table (with search filter)
+  const qLow = qSearch.trim().toLowerCase();
+  const list = cur
+    .filter(t => day ? t[4] === day : mon !== null ? mon.includes(+t[4].slice(5,7) - 1) : true)
+    .filter(t => !qLow || String(t[1]).toLowerCase().includes(qLow) || String(t[8]).toLowerCase().includes(qLow) || String(t[0]).toLowerCase().includes(qLow))
+    .slice().reverse();
+  $("tt").textContent = `Trades closed ${day ? "on " + nice(day) : mon !== null ? "in " + (mon.length === 1 ? MN[mon[0]] : MN[mon[0]] + "–" + MN[mon.at(-1)]) + ", " + yl(yr) : "in " + yl(yr)} (${list.length})`;
+  $("tr").innerHTML =
+    "<tr><th class='l'>Symbol</th><th class='l'>Strategy</th><th>Qty</th><th class='l'>Entry date</th><th>Entry</th><th class='l'>Exit date</th><th>Exit</th><th>Hold</th><th class='l'>Reason</th><th>Net P&L</th></tr>"
+    + (list.length ? list.map(t => `<tr>
+        <td class="l"><b>${esc(t[1])}</b></td>
+        <td class="l">${esc(t[0])}</td>
+        <td>${t[2]}</td>
+        <td class="l">${nice(t[3])}</td>
+        <td>${px(t[5])}</td>
+        <td class="l">${nice(t[4])}</td>
+        <td>${px(t[6])}</td>
+        <td>${t[9] ?? 0}d</td>
+        <td class="l">${esc(t[8])}</td>
+        <td>${col(t[7])}</td>
+      </tr>`).join("")
+      : `<tr><td colspan="10" class="l mut">No closed trades in this selection.</td></tr>`);
+
+  renderWatchlist();
+}
+
+$("trSearch").addEventListener("input", e => { qSearch = e.target.value; render(); });
+initTheme();
+render();
 </script>
 </body>
 </html>
@@ -725,10 +812,23 @@ if (!DATA.watchlist.length) {{
 
 def main() -> None:
     t0 = time.time()
-    DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    payload = build_payload()
-    OUT_HTML.write_text(render_html(payload), encoding="utf-8")
-    print(f"Done in {time.time() - t0:.2f}s! Generated {OUT_HTML} (as of {payload['meta']['as_of_date']})", flush=True)
+    parser = argparse.ArgumentParser(description="Build Broker-Console Live Portfolio Dashboard (docs/index.html).")
+    parser.add_argument("--portfolio-dir", default=str(PORTFOLIO_DIR))
+    parser.add_argument("--out", default=str(OUT_HTML), help="Output HTML path (default docs/index.html)")
+    args = parser.parse_args()
+
+    payload = build_payload(Path(args.portfolio_dir))
+    payload_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    html_doc = HTML_TEMPLATE.replace("__PAYLOAD_JSON__", payload_json)
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_doc, encoding="utf-8")
+    print(
+        f"Done in {time.time() - t0:.2f}s! Generated {out_path} "
+        f"(as of {payload['meta']['as_of']}, {len(html_doc):,} bytes)",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
