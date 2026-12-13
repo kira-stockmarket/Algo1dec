@@ -1,601 +1,840 @@
 """
-Step 5 (Shadow) — Professional Broker-Console Shadow V4 Paper-Trading Dashboard
-
-Matches the clean broker-console P&L calendar layout (daily green/red heatmap,
-FY/CY toggle, month-by-year & quarter-by-year matrix, click-through closed trades,
-next-morning 9:15 AM action queue, and open positions with exact Stop Loss,
-Target / Next-Stage level, and Mom V4 Stage).
+Step 4B (Shadow) — Parallel Shadow Paper-Trading Tracker for Finalized Dual-Sleeve V4
+Strategy: 50% ML 22d (6 slots) + 50% Mom V4 (2Stg_20D25_50D50_Cap20, 10 slots, 20% sleeve cap)
 
 ISOLATION GUARANTEE:
-  - Strictly READ-ONLY on `artifacts/shadow_v4/` and optional live baseline equity CSV.
-  - Writes ONLY `artifacts/shadow_v4/shadow_dashboard.html`.
-  - Never modifies current live trades, `artifacts/portfolio_state.json`, or live dashboard.
+  - Strictly READ-ONLY on `data/` and any existing live tracker files.
+  - Writes ONLY inside `artifacts/shadow_v4/` (never touches current live trades,
+    `artifacts/portfolio_state.json`, or live Supabase tables).
+  - Idempotent: re-running on an already-processed date is a safe no-op.
+
+Outputs (in artifacts/shadow_v4/):
+  - shadow_state.json
+  - shadow_open_positions.csv
+  - shadow_trades.csv
+  - shadow_equity_curve.csv
+  - shadow_rebalances.csv
+  - shadow_daily_actions.json   (tomorrow's 9:15 AM BUY / SELL / CAP-TRIM queue)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
+SIGNALS_PARQUET = Path("data/signals/daily_signals.parquet")
+RAW_STOCKS_DIR = Path("data/raw/stocks")
+BENCHMARK_PARQUET = Path("data/raw/nifty_benchmark.parquet")
 SHADOW_DIR = Path("artifacts/shadow_v4")
-LIVE_EQUITY_CANDIDATES = [
-    Path("artifacts/equity_curve.csv"),
-    Path("artifacts/live_equity_curve.csv"),
-    Path("artifacts/portfolio_equity_curve.csv"),
-]
+
+SLEEVE_ML = "ML 22d"
+SLEEVE_MOM = "Mom V4"
+
+DEFAULT_CFG = {
+    "strategy": "dual_sleeve_50_50_v4_2stg_cap20_shadow",
+    "initial_capital": 500_000.0,
+    "ml_weight": 0.50,
+    "mom_weight": 0.50,
+    # Sleeve A: ML 22d
+    "ml_max_positions": 6,
+    "ml_max_per_sector": 2,
+    "prob_threshold": 0.22,
+    "max_mae_limit": -0.095,
+    "min_turnover_cr_ml": 5.0,
+    "target_pct": 0.20,
+    "stop_pct_ml": 0.08,
+    "horizon_sessions": 22,
+    # Sleeve B: Mom V4 (2Stg_20D25_50D50_Cap20)
+    "mom_max_positions": 10,
+    "mom_max_per_sector": 2,
+    "stop_pct_mom": 0.08,
+    "min_turnover_cr_mom": 10.0,
+    "sma50_exit_days": 2,
+    "sma50_exit_buffer_pct": 0.02,
+    "mom_score_fade_ratio": 0.45,
+    "mom_min_hold_days": 5,
+    "mom_cushion_pct": 0.20,
+    "mom_cushion_donch": 25,
+    "mom_stage2_pct": 0.50,
+    "mom_stage2_donch": 50,
+    "mom_pos_cap": 0.20,
+    "mom_pos_cap_deadband": 1.02,
+    # Rebalance & Execution Costs
+    "annual_rebalance": True,
+    "rebal_drift_band": 0.05,
+    "cash_yield_pa": 0.06,
+    "slippage_one_way": 0.0015,
+    "dp_charge": 15.93,
+}
 
 
-def safe_read_csv(p: Path) -> pd.DataFrame:
-    if not p.exists() or p.stat().st_size == 0:
-        return pd.DataFrame()
-    try:
-        return pd.read_csv(p)
-    except Exception:
-        return pd.DataFrame()
+def calc_buy_cost(notional: float, slippage: float) -> float:
+    stt = 0.0010 * notional
+    stamp = 0.00015 * notional
+    exch_sebi = 0.000035 * notional
+    gst = 0.18 * exch_sebi
+    return stt + stamp + exch_sebi + gst + (slippage * notional)
 
 
-def safe_float(val, default=None):
-    if val is None or pd.isna(val):
-        return default
-    try:
-        return round(float(val), 2)
-    except Exception:
-        return default
+def calc_sell_cost(notional: float, slippage: float, dp_charge: float = 15.93) -> float:
+    stt = 0.0010 * notional
+    exch_sebi = 0.000035 * notional
+    gst = 0.18 * exch_sebi
+    return stt + exch_sebi + gst + (slippage * notional) + dp_charge
 
 
-def build_payload(shadow_dir: Path) -> dict:
-    state_path = shadow_dir / "shadow_state.json"
-    if not state_path.exists():
-        raise FileNotFoundError(
-            f"Missing {state_path}. Run scripts/step4b_shadow_v4_tracker.py first."
-        )
+def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize().astype("datetime64[ns]")
+    return df
 
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    actions_path = shadow_dir / "shadow_daily_actions.json"
-    actions = (
-        json.loads(actions_path.read_text(encoding="utf-8"))
-        if actions_path.exists()
-        else {}
-    )
 
-    eq_df = safe_read_csv(shadow_dir / "shadow_equity_curve.csv")
-    open_df = safe_read_csv(shadow_dir / "shadow_open_positions.csv")
-    trades_df = safe_read_csv(shadow_dir / "shadow_trades.csv")
+def load_or_init_state(state_path: Path, cfg: dict, start_date: str | None = None) -> dict:
+    if state_path.exists():
+        return json.loads(state_path.read_text(encoding="utf-8"))
 
-    init_cap = float(state.get("initial_capital", 500_000.0))
-    latest_nav = float(eq_df["nav"].iloc[-1]) if not eq_df.empty else init_cap
-    latest_ml = float(eq_df["nav_ml"].iloc[-1]) if not eq_df.empty else init_cap / 2.0
-    latest_mom = float(eq_df["nav_mom"].iloc[-1]) if not eq_df.empty else init_cap / 2.0
-    latest_util = float(eq_df["utilization_pct"].iloc[-1]) if not eq_df.empty else 0.0
-    as_of = str(state.get("last_processed_date") or date.today().isoformat())
-    start_date = str(state.get("start_date") or as_of)
+    init_cap = float(cfg["initial_capital"])
+    ml_cap = round(init_cap * float(cfg["ml_weight"]), 2)
+    mom_cap = round(init_cap - ml_cap, 2)
+    return {
+        "strategy": cfg["strategy"],
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "start_date": start_date,
+        "last_processed_date": None,
+        "initial_capital": init_cap,
+        "cash_ml": ml_cap,
+        "cash_mom": mom_cap,
+        "cash_yield_earned": 0.0,
+        "next_trade_id": 1,
+        "open_positions": [],
+        "pending_buys": [],
+        "closed_trades": [],
+        "rebalances": [],
+        "equity_curve": [],
+    }
 
-    max_dd = 0.0
-    if not eq_df.empty and len(eq_df) > 1:
-        nav_s = eq_df["nav"].astype(float)
-        max_dd = round(float((nav_s / nav_s.cummax() - 1.0).min() * 100.0), 2)
 
-    live_ref = None
-    for lp in LIVE_EQUITY_CANDIDATES:
-        ldf = safe_read_csv(lp)
-        if not ldf.empty and "nav" in ldf.columns:
-            live_ref = {
-                "nav": round(float(ldf["nav"].iloc[-1]), 2),
-                "date": str(ldf["date"].iloc[-1]) if "date" in ldf.columns else "N/A",
-                "file": lp.name,
+def load_market_snapshot(
+    symbols: list[str],
+    sector_map: dict[str, str],
+    dates_needed: set[pd.Timestamp],
+) -> tuple[dict[str, dict[pd.Timestamp, dict]], dict[pd.Timestamp, pd.DataFrame]]:
+    ohlc_map: dict[str, dict[pd.Timestamp, dict]] = {}
+    mom_chunks: list[pd.DataFrame] = []
+    min_dt = min(dates_needed)
+
+    for sym in symbols:
+        p = RAW_STOCKS_DIR / f"{sym}.parquet"
+        if not p.exists():
+            continue
+        df = pd.read_parquet(p)
+        cols_lower = {c.lower(): c for c in df.columns}
+        req = ["date", "open", "high", "low", "close"]
+        if any(k not in cols_lower for k in req):
+            continue
+
+        rename_map = {cols_lower[k]: k for k in req}
+        has_vol = "volume" in cols_lower
+        if has_vol:
+            rename_map[cols_lower["volume"]] = "volume"
+
+        df = df[list(rename_map.keys())].rename(columns=rename_map)
+        df = normalize_dates(df).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+        if df.empty:
+            continue
+
+        close = df["close"].astype(float)
+        high = df["high"].astype(float)
+        low = df["low"].astype(float)
+
+        df["sma50"] = close.rolling(50, min_periods=50).mean()
+        df["sma200"] = close.rolling(200, min_periods=200).mean()
+        df["low25"] = low.rolling(25, min_periods=25).min().shift(1)
+        df["low50"] = low.rolling(50, min_periods=50).min().shift(1)
+        high252 = high.rolling(252, min_periods=200).max()
+        sessions = np.arange(1, len(df) + 1)
+
+        ret_3m = close.pct_change(63)
+        ret_6m = close.pct_change(126)
+        vol_6m = close.pct_change().rolling(126, min_periods=100).std() * np.sqrt(252.0)
+        df["mom_score"] = (0.5 * ret_6m + 0.5 * ret_3m) / (vol_6m + 0.05)
+
+        if has_vol:
+            df["med_to_20_cr"] = (close * df["volume"].astype(float)).rolling(20, min_periods=10).median() / 1e7
+        else:
+            df["med_to_20_cr"] = np.nan
+
+        df["is_leader"] = (
+            (sessions >= 250)
+            & (close > df["sma50"])
+            & (close > df["sma200"])
+            & (close >= 0.80 * high252)
+            & (ret_6m > 0.0)
+        ).fillna(False)
+
+        sub = df.loc[df["date"] >= min_dt]
+        if sub.empty:
+            continue
+
+        ohlc_map[sym] = {
+            row.date: {
+                "open": float(row.open),
+                "high": float(row.high),
+                "low": float(row.low),
+                "close": float(row.close),
+                "sma50": float(row.sma50) if np.isfinite(row.sma50) else np.nan,
+                "mom_score": float(row.mom_score) if np.isfinite(row.mom_score) else np.nan,
+                "low25": float(row.low25) if np.isfinite(row.low25) else np.nan,
+                "low50": float(row.low50) if np.isfinite(row.low50) else np.nan,
             }
-            break
+            for row in sub.itertuples(index=False)
+            if np.isfinite(row.open) and row.open > 0 and np.isfinite(row.close) and row.close > 0
+        }
 
-    # Closed trades array:
-    # [sleeve, symbol, qty, entry_date, exit_date, entry_px, exit_px, net_pnl, reason, stage, total_cost, days_held]
-    trades_list = []
-    if not trades_df.empty:
-        for r in trades_df.itertuples(index=False):
-            trades_list.append(
-                [
-                    str(r.sleeve),
-                    str(r.symbol),
-                    int(r.qty),
-                    str(r.entry_date),
-                    str(r.exit_date),
-                    safe_float(r.entry_px, 0.0),
-                    safe_float(r.exit_px, 0.0),
-                    safe_float(r.net_pnl, 0.0),
-                    str(r.exit_reason),
-                    int(getattr(r, "cushion_stage", 0) or 0),
-                    safe_float(getattr(r, "total_cost", 0.0), 0.0),
-                    int(getattr(r, "days_held", 0) or 0),
-                ]
-            )
+        lead_sub = sub.loc[
+            sub["date"].isin(dates_needed) & sub["is_leader"] & np.isfinite(sub["mom_score"]),
+            ["date", "close", "sma50", "mom_score", "med_to_20_cr"],
+        ].copy()
+        if not lead_sub.empty:
+            lead_sub["symbol"] = sym
+            lead_sub["sector"] = sector_map.get(sym, "Unknown")
+            mom_chunks.append(lead_sub)
 
-    # Open positions list with full Stop Loss, Target, Trail levels, and Momentum Stage
-    open_list = []
-    if not open_df.empty:
-        for r in open_df.itertuples(index=False):
-            slv = str(r.sleeve)
-            epx = safe_float(r.entry_px, 0.0)
-            lpx = safe_float(r.last_close, epx)
-            qty = int(r.qty)
-            bc = safe_float(r.buy_cost, 0.0)
-            stg = int(getattr(r, "cushion_stage", 0) or 0)
-            stop_px = safe_float(getattr(r, "stop_px", None), round(epx * 0.92, 2))
-            target_px = safe_float(getattr(r, "target_px", None), None)
-            if slv == "ML 22d" and target_px is None:
-                target_px = round(epx * 1.20, 2)
+    if mom_chunks:
+        all_mom = pd.concat(mom_chunks, ignore_index=True)
+        mom_by_date = {
+            dt: grp.sort_values("mom_score", ascending=False)
+            for dt, grp in all_mom.groupby("date")
+        }
+    else:
+        mom_by_date = {}
 
-            slv_nav = latest_ml if slv == "ML 22d" else latest_mom
-            wt_pct = round((qty * lpx / slv_nav) * 100.0, 1) if slv_nav > 0 else 0.0
+    return ohlc_map, mom_by_date
 
-            open_list.append(
+
+def sleeve_open_equity(
+    state: dict,
+    sleeve: str,
+    ohlc_map: dict[str, dict[pd.Timestamp, dict]],
+    dt: pd.Timestamp,
+) -> float:
+    cash = float(state["cash_ml"] if sleeve == SLEEVE_ML else state["cash_mom"])
+    inv = 0.0
+    for p in state["open_positions"]:
+        if p["sleeve"] != sleeve:
+            continue
+        bar = ohlc_map.get(p["symbol"], {}).get(dt)
+        px = bar["open"] if bar is not None else float(p["last_close"])
+        inv += int(p["qty"]) * px
+    return cash + inv
+
+
+def process_session(
+    state: dict,
+    cfg: dict,
+    dt: pd.Timestamp,
+    nifty_above_50: set[pd.Timestamp],
+    sig_by_date: dict[pd.Timestamp, pd.DataFrame],
+    ohlc_map: dict[str, dict[pd.Timestamp, dict]],
+    mom_by_date: dict[pd.Timestamp, pd.DataFrame],
+) -> None:
+    dt_str = str(dt.date())
+    prev_dt_str = state.get("last_processed_date")
+    prev_dt = pd.Timestamp(prev_dt_str) if prev_dt_str else None
+
+    slip = float(cfg["slippage_one_way"])
+    dp_charge = float(cfg["dp_charge"])
+    daily_cash_rate = (1.0 + float(cfg["cash_yield_pa"])) ** (1.0 / 252.0) - 1.0
+
+    # 0. Idle cash yield (Liquid Bees) on days after initial day
+    if prev_dt is not None and daily_cash_rate > 0.0:
+        for ck in ("cash_ml", "cash_mom"):
+            if state[ck] > 0:
+                inc = state[ck] * daily_cash_rate
+                state[ck] += inc
+                state["cash_yield_earned"] = round(float(state["cash_yield_earned"]) + inc, 2)
+
+    # 1A. Execute pending next-open SELLs and Mom V4 20% Cap Trims FIRST
+    remaining_open = []
+    for pos in state["open_positions"]:
+        if not pos.get("exit_next_open") and int(pos.get("pending_trim_qty", 0)) <= 0:
+            remaining_open.append(pos)
+            continue
+        sleeve = pos["sleeve"]
+        cash_key = "cash_ml" if sleeve == SLEEVE_ML else "cash_mom"
+        bar = ohlc_map.get(pos["symbol"], {}).get(dt)
+        if bar is None:
+            remaining_open.append(pos)
+            continue
+
+        open_px = bar["open"]
+        if pos.get("exit_next_open"):
+            pos["days_held"] = int(pos["days_held"]) + 1
+            sell_qty = int(pos["qty"])
+            sell_notional = sell_qty * open_px
+            sell_cost = calc_sell_cost(sell_notional, slip, dp_charge)
+            state[cash_key] += sell_notional - sell_cost
+
+            entry_notional = sell_qty * float(pos["entry_px"])
+            cost_basis = entry_notional + float(pos["buy_cost"])
+            net_pnl = (sell_notional - sell_cost) - cost_basis
+            state["closed_trades"].append(
                 {
-                    "sleeve": slv,
-                    "symbol": str(r.symbol),
-                    "sector": str(getattr(r, "sector", "") or ""),
-                    "entry_date": str(r.entry_date),
-                    "days_held": int(getattr(r, "days_held", 0) or 0),
-                    "qty": qty,
-                    "entry_px": epx,
-                    "last_px": lpx,
-                    "buy_cost": bc,
-                    "stage": stg,
-                    "stop_px": stop_px,
-                    "target_px": target_px,
-                    "sma50": safe_float(getattr(r, "last_sma50", None), None),
-                    "low25": safe_float(getattr(r, "last_low25", None), None),
-                    "low50": safe_float(getattr(r, "last_low50", None), None),
-                    "sleeve_wt": wt_pct,
-                    "exit_next_open": bool(getattr(r, "exit_next_open", False)),
-                    "exit_reason": str(getattr(r, "exit_reason", "") or ""),
-                    "pending_trim_qty": int(getattr(r, "pending_trim_qty", 0) or 0),
+                    "trade_id": pos["trade_id"],
+                    "sleeve": sleeve,
+                    "symbol": pos["symbol"],
+                    "sector": pos["sector"],
+                    "entry_date": pos["entry_date"],
+                    "exit_date": dt_str,
+                    "qty": sell_qty,
+                    "entry_px": pos["entry_px"],
+                    "exit_px": round(open_px, 2),
+                    "days_held": pos["days_held"],
+                    "cushion_stage": int(pos.get("cushion_stage", 0)),
+                    "exit_reason": pos.get("exit_reason") or "sma50_v4_exit",
+                    "total_cost": round(float(pos["buy_cost"]) + sell_cost, 2),
+                    "net_pnl": round(net_pnl, 2),
+                    "net_ret_pct": round((net_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0,
+                }
+            )
+        else:
+            sell_qty = min(int(pos["qty"]) - 1, int(pos.get("pending_trim_qty", 0)))
+            pos["pending_trim_qty"] = 0
+            if sell_qty > 0:
+                orig_qty = int(pos["qty"])
+                sell_notional = sell_qty * open_px
+                sell_cost = calc_sell_cost(sell_notional, slip, dp_charge)
+                state[cash_key] += sell_notional - sell_cost
+
+                alloc_buy_cost = float(pos["buy_cost"]) * (sell_qty / orig_qty)
+                pos["buy_cost"] = round(float(pos["buy_cost"]) - alloc_buy_cost, 2)
+                pos["qty"] = orig_qty - sell_qty
+
+                entry_notional = sell_qty * float(pos["entry_px"])
+                cost_basis = entry_notional + alloc_buy_cost
+                net_pnl = (sell_notional - sell_cost) - cost_basis
+                state["closed_trades"].append(
+                    {
+                        "trade_id": pos["trade_id"],
+                        "sleeve": sleeve,
+                        "symbol": pos["symbol"],
+                        "sector": pos["sector"],
+                        "entry_date": pos["entry_date"],
+                        "exit_date": dt_str,
+                        "qty": sell_qty,
+                        "entry_px": pos["entry_px"],
+                        "exit_px": round(open_px, 2),
+                        "days_held": int(pos["days_held"]) + 1,
+                        "cushion_stage": int(pos.get("cushion_stage", 0)),
+                        "exit_reason": "pos_cap_trim",
+                        "total_cost": round(alloc_buy_cost + sell_cost, 2),
+                        "net_pnl": round(net_pnl, 2),
+                        "net_ret_pct": round((net_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0,
+                    }
+                )
+            remaining_open.append(pos)
+    state["open_positions"] = remaining_open
+
+    # 1A-bis. Annual Jan-1 50/50 Rebalance (if drift >= 5%)
+    if cfg["annual_rebalance"] and prev_dt is not None and dt.year != prev_dt.year:
+        ml_eq = sleeve_open_equity(state, SLEEVE_ML, ohlc_map, dt)
+        mom_eq = sleeve_open_equity(state, SLEEVE_MOM, ohlc_map, dt)
+        tot_eq = ml_eq + mom_eq
+        if tot_eq > 0 and abs((ml_eq / tot_eq) - 0.50) >= float(cfg["rebal_drift_band"]):
+            target_eq = tot_eq / 2.0
+            over_slv = SLEEVE_ML if ml_eq > target_eq else SLEEVE_MOM
+            over_ck = "cash_ml" if over_slv == SLEEVE_ML else "cash_mom"
+            under_ck = "cash_mom" if over_slv == SLEEVE_ML else "cash_ml"
+            need = abs(ml_eq - target_eq)
+
+            cash_move = min(float(state[over_ck]), need)
+            state[over_ck] -= cash_move
+            state[under_ck] += cash_move
+            rem = need - cash_move
+            trims = 0
+            trimmed_proceeds = 0.0
+
+            if rem > 1000.0:
+                over_pos = [p for p in state["open_positions"] if p["sleeve"] == over_slv and int(p["qty"]) > 0]
+                vals = []
+                tot_v = 0.0
+                for p in over_pos:
+                    b = ohlc_map.get(p["symbol"], {}).get(dt)
+                    if b is None:
+                        continue
+                    v = int(p["qty"]) * b["open"]
+                    vals.append((p, b["open"], v))
+                    tot_v += v
+                if tot_v > 0:
+                    frac = min(1.0, rem / tot_v)
+                    for p, px, _ in vals:
+                        sq = min(int(p["qty"]), int(round(int(p["qty"]) * frac)))
+                        if sq <= 0:
+                            continue
+                        oq = int(p["qty"])
+                        sn = sq * px
+                        sc = calc_sell_cost(sn, slip, dp_charge)
+                        np_ = max(0.0, sn - sc)
+                        state[under_ck] += np_
+                        trimmed_proceeds += np_
+                        abc = float(p["buy_cost"]) * (sq / oq)
+                        p["buy_cost"] = round(float(p["buy_cost"]) - abc, 2)
+                        p["qty"] = oq - sq
+                        trims += 1
+                        cb = sq * float(p["entry_px"]) + abc
+                        net_pnl = np_ - cb
+                        state["closed_trades"].append(
+                            {
+                                "trade_id": p["trade_id"],
+                                "sleeve": over_slv,
+                                "symbol": p["symbol"],
+                                "sector": p["sector"],
+                                "entry_date": p["entry_date"],
+                                "exit_date": dt_str,
+                                "qty": sq,
+                                "entry_px": p["entry_px"],
+                                "exit_px": round(px, 2),
+                                "days_held": int(p["days_held"]) + 1,
+                                "cushion_stage": int(p.get("cushion_stage", 0)),
+                                "exit_reason": "annual_rebal_trim",
+                                "total_cost": round(abc + sc, 2),
+                                "net_pnl": round(net_pnl, 2),
+                                "net_ret_pct": round((net_pnl / cb) * 100.0, 2) if cb > 0 else 0.0,
+                            }
+                        )
+                    state["open_positions"] = [p for p in state["open_positions"] if int(p["qty"]) > 0]
+
+            state["rebalances"].append(
+                {
+                    "date": dt_str,
+                    "total_equity": round(tot_eq, 2),
+                    "ml_wt_before_pct": round((ml_eq / tot_eq) * 100.0, 2),
+                    "direction": f"{over_slv} -> {SLEEVE_MOM if over_slv == SLEEVE_ML else SLEEVE_ML}",
+                    "amount_moved": round(cash_move + trimmed_proceeds, 2),
+                    "stock_trims": trims,
                 }
             )
 
-    return {
-        "meta": {
-            "as_of": as_of,
-            "start_date": start_date,
-            "initial_capital": round(init_cap, 2),
-            "nav": round(latest_nav, 2),
-            "nav_ml": round(latest_ml, 2),
-            "nav_mom": round(latest_mom, 2),
-            "cash_ml": round(float(state.get("cash_ml", 0.0)), 2),
-            "cash_mom": round(float(state.get("cash_mom", 0.0)), 2),
-            "cash_yield_earned": round(float(state.get("cash_yield_earned", 0.0)), 2),
-            "utilization_pct": round(latest_util, 1),
-            "max_dd_pct": max_dd,
-            "live_ref": live_ref,
-        },
-        "actions": {
-            "sells": actions.get("pending_sells_next_open", []),
-            "trims": actions.get("pending_cap_trims_next_open", []),
-            "buys": actions.get("pending_buys_next_open", []),
-        },
-        "trades": trades_list,
-        "open": open_list,
+    # 1B. Execute pending next-open BUYs
+    for order in state["pending_buys"]:
+        sleeve = order["sleeve"]
+        cash_key = "cash_ml" if sleeve == SLEEVE_ML else "cash_mom"
+        bar = ohlc_map.get(order["symbol"], {}).get(dt)
+        if bar is None:
+            continue
+
+        open_px = bar["open"]
+        alloc = min(float(order["alloc_cash"]), float(state[cash_key]) * 0.995)
+        qty = int(alloc // (open_px * (1.0 + 0.0012 + slip)))
+        if qty <= 0:
+            continue
+        notional = qty * open_px
+        buy_cost = calc_buy_cost(notional, slip)
+        if notional + buy_cost > float(state[cash_key]):
+            continue
+
+        state[cash_key] -= notional + buy_cost
+        stop_pct = float(cfg["stop_pct_ml"] if sleeve == SLEEVE_ML else cfg["stop_pct_mom"])
+        target_px = round(open_px * (1.0 + float(cfg["target_pct"])), 2) if sleeve == SLEEVE_ML else None
+
+        state["open_positions"].append(
+            {
+                "trade_id": int(state["next_trade_id"]),
+                "sleeve": sleeve,
+                "symbol": order["symbol"],
+                "sector": order["sector"],
+                "signal_date": order["signal_date"],
+                "entry_date": dt_str,
+                "entry_px": round(open_px, 2),
+                "qty": qty,
+                "buy_cost": round(buy_cost, 2),
+                "stop_px": round(open_px * (1.0 - stop_pct), 2),
+                "target_px": target_px,
+                "days_held": 0,
+                "last_close": round(open_px, 2),
+                "last_sma50": round(bar["sma50"], 2) if np.isfinite(bar["sma50"]) else None,
+                "last_low25": round(bar["low25"], 2) if np.isfinite(bar["low25"]) else None,
+                "last_low50": round(bar["low50"], 2) if np.isfinite(bar["low50"]) else None,
+                "last_mom_score": round(bar["mom_score"], 2) if np.isfinite(bar["mom_score"]) else None,
+                "score": order.get("score"),
+                "cushion_stage": 0,
+                "below_sma50_streak": 0,
+                "exit_next_open": False,
+                "exit_reason": None,
+                "pending_trim_qty": 0,
+            }
+        )
+        state["next_trade_id"] = int(state["next_trade_id"]) + 1
+    state["pending_buys"] = []
+
+    # 2. Intraday Stops, ML Targets/Time, and Mom V4 3-Stage EOD Rules
+    still_open = []
+    for pos in state["open_positions"]:
+        sleeve = pos["sleeve"]
+        cash_key = "cash_ml" if sleeve == SLEEVE_ML else "cash_mom"
+        bar = ohlc_map.get(pos["symbol"], {}).get(dt)
+        if bar is None:
+            still_open.append(pos)
+            continue
+
+        o, h, l, c = bar["open"], bar["high"], bar["low"], bar["close"]
+        pos["days_held"] = int(pos["days_held"]) + 1
+        pos["last_close"] = round(c, 2)
+        pos["last_sma50"] = round(bar["sma50"], 2) if np.isfinite(bar["sma50"]) else None
+        pos["last_low25"] = round(bar["low25"], 2) if np.isfinite(bar["low25"]) else None
+        pos["last_low50"] = round(bar["low50"], 2) if np.isfinite(bar["low50"]) else None
+        pos["last_mom_score"] = round(bar["mom_score"], 2) if np.isfinite(bar["mom_score"]) else None
+
+        exit_px, reason = None, None
+        stop_px = float(pos["stop_px"])
+        target_px = float(pos["target_px"]) if pos.get("target_px") is not None else None
+
+        if pos["days_held"] == 1:
+            if l <= stop_px:
+                exit_px, reason = stop_px, "stop"
+            elif target_px is not None and h >= target_px:
+                exit_px, reason = target_px, "target"
+        else:
+            if o <= stop_px:
+                exit_px, reason = o, "stop_gap"
+            elif target_px is not None and o >= target_px:
+                exit_px, reason = o, "target_gap"
+            elif l <= stop_px:
+                exit_px, reason = stop_px, "stop"
+            elif target_px is not None and h >= target_px:
+                exit_px, reason = target_px, "target"
+
+        if exit_px is None and sleeve == SLEEVE_ML and pos["days_held"] >= int(cfg["horizon_sessions"]):
+            exit_px, reason = c, "time"
+
+        if exit_px is not None:
+            sell_notional = int(pos["qty"]) * exit_px
+            sell_cost = calc_sell_cost(sell_notional, slip, dp_charge)
+            state[cash_key] += sell_notional - sell_cost
+
+            cost_basis = int(pos["qty"]) * float(pos["entry_px"]) + float(pos["buy_cost"])
+            net_pnl = (sell_notional - sell_cost) - cost_basis
+            state["closed_trades"].append(
+                {
+                    "trade_id": pos["trade_id"],
+                    "sleeve": sleeve,
+                    "symbol": pos["symbol"],
+                    "sector": pos["sector"],
+                    "entry_date": pos["entry_date"],
+                    "exit_date": dt_str,
+                    "qty": int(pos["qty"]),
+                    "entry_px": pos["entry_px"],
+                    "exit_px": round(exit_px, 2),
+                    "days_held": pos["days_held"],
+                    "cushion_stage": int(pos.get("cushion_stage", 0)),
+                    "exit_reason": reason,
+                    "total_cost": round(float(pos["buy_cost"]) + sell_cost, 2),
+                    "net_pnl": round(net_pnl, 2),
+                    "net_ret_pct": round((net_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0,
+                }
+            )
+            continue
+
+        # Mom V4 EOD Cushion Graduation & Active Stage Trail
+        if sleeve == SLEEVE_MOM:
+            est_sn = int(pos["qty"]) * c
+            est_sc = calc_sell_cost(est_sn, slip, dp_charge)
+            cb = int(pos["qty"]) * float(pos["entry_px"]) + float(pos["buy_cost"])
+            net_r = (est_sn - est_sc - cb) / cb if cb > 0 else 0.0
+
+            if int(pos["cushion_stage"]) == 0 and net_r >= float(cfg["mom_cushion_pct"]):
+                pos["cushion_stage"] = 1
+                pos["below_sma50_streak"] = 0
+            if int(pos["cushion_stage"]) == 1 and net_r >= float(cfg["mom_stage2_pct"]):
+                pos["cushion_stage"] = 2
+                pos["below_sma50_streak"] = 0
+
+            stg = int(pos["cushion_stage"])
+            if stg == 0:
+                sma50 = bar["sma50"]
+                if np.isfinite(sma50):
+                    if c < sma50:
+                        pos["below_sma50_streak"] = int(pos.get("below_sma50_streak", 0)) + 1
+                        if (
+                            pos["below_sma50_streak"] >= int(cfg["sma50_exit_days"])
+                            or c <= sma50 * (1.0 - float(cfg["sma50_exit_buffer_pct"]))
+                        ):
+                            pos["exit_next_open"] = True
+                            pos["exit_reason"] = "sma50_v4_exit"
+                    else:
+                        pos["below_sma50_streak"] = 0
+            elif stg == 1:
+                l25 = bar["low25"]
+                if np.isfinite(l25) and c < l25:
+                    pos["exit_next_open"] = True
+                    pos["exit_reason"] = "cush1_donch25_exit"
+            else:
+                l50 = bar["low50"]
+                if np.isfinite(l50) and c < l50:
+                    pos["exit_next_open"] = True
+                    pos["exit_reason"] = "cush2_donch50_exit"
+
+        still_open.append(pos)
+    state["open_positions"] = still_open
+
+    # 2B. Mom V4 Stage-0 ScoreFade 45% (disabled once cushion_stage >= 1)
+    mom_open_all = [p for p in state["open_positions"] if p["sleeve"] == SLEEVE_MOM]
+    held_mom = {p["symbol"] for p in mom_open_all}
+    top_repl_score = 0.0
+    if dt in mom_by_date:
+        day_m = mom_by_date[dt]
+        day_m = day_m[day_m["med_to_20_cr"].fillna(float(cfg["min_turnover_cr_mom"])) >= float(cfg["min_turnover_cr_mom"])]
+        for row in day_m.itertuples(index=False):
+            if row.symbol not in held_mom:
+                top_repl_score = float(row.mom_score)
+                break
+
+    for pos in mom_open_all:
+        if pos.get("exit_next_open") or int(pos["cushion_stage"]) > 0 or int(pos["days_held"]) < int(cfg["mom_min_hold_days"]):
+            continue
+        bar = ohlc_map.get(pos["symbol"], {}).get(dt)
+        cur_sc = bar["mom_score"] if bar is not None else np.nan
+        if (not np.isfinite(cur_sc)) or (cur_sc <= 0.0) or (
+            top_repl_score > 0.0 and cur_sc < float(cfg["mom_score_fade_ratio"]) * top_repl_score
+        ):
+            pos["exit_next_open"] = True
+            pos["exit_reason"] = "score_fade_45"
+
+    # 3. Record EOD NAV & queue Mom V4 20% Sleeve Cap Trims
+    inv_ml = sum(int(p["qty"]) * float(p["last_close"]) for p in state["open_positions"] if p["sleeve"] == SLEEVE_ML)
+    inv_mom = sum(int(p["qty"]) * float(p["last_close"]) for p in mom_open_all)
+    nav_ml = float(state["cash_ml"]) + inv_ml
+    nav_mom = float(state["cash_mom"]) + inv_mom
+    nav = nav_ml + nav_mom
+    invested = inv_ml + inv_mom
+
+    if nav_mom > 0:
+        cap_rupees = float(cfg["mom_pos_cap"]) * nav_mom
+        for pos in mom_open_all:
+            if pos.get("exit_next_open") or float(pos["last_close"]) <= 0:
+                continue
+            pos_val = int(pos["qty"]) * float(pos["last_close"])
+            if pos_val > cap_rupees * float(cfg["mom_pos_cap_deadband"]):
+                trim_q = int((pos_val - cap_rupees) // float(pos["last_close"]))
+                if 0 < trim_q < int(pos["qty"]):
+                    pos["pending_trim_qty"] = trim_q
+
+    state["equity_curve"].append(
+        {
+            "date": dt_str,
+            "nav": round(nav, 2),
+            "nav_ml": round(nav_ml, 2),
+            "nav_mom": round(nav_mom, 2),
+            "cash": round(float(state["cash_ml"]) + float(state["cash_mom"]), 2),
+            "invested": round(invested, 2),
+            "open_slots": len(state["open_positions"]),
+            "utilization_pct": round((invested / nav) * 100.0, 2) if nav > 0 else 0.0,
+            "ml_weight_pct": round((nav_ml / nav) * 100.0, 2) if nav > 0 else 50.0,
+        }
+    )
+
+    # 4A. Queue next-open BUYs for Sleeve A (ML 22d)
+    ml_open = [p for p in state["open_positions"] if p["sleeve"] == SLEEVE_ML]
+    ml_free = int(cfg["ml_max_positions"]) - len(ml_open)
+    if ml_free > 0 and dt in sig_by_date:
+        day_sig = sig_by_date[dt]
+        elig = day_sig[
+            (day_sig["p_hit"] >= float(cfg["prob_threshold"]))
+            & (day_sig["ev_score"] > 0.0)
+            & (day_sig["pred_mae"] >= float(cfg["max_mae_limit"]))
+            & (day_sig["med_to_20_cr"].fillna(0.0) >= float(cfg["min_turnover_cr_ml"]))
+        ]
+        held_ml = {p["symbol"] for p in ml_open}
+        sec_ml: dict[str, int] = {}
+        for p in ml_open:
+            sec_ml[p["sector"]] = sec_ml.get(p["sector"], 0) + 1
+        base_slot = nav_ml / int(cfg["ml_max_positions"])
+        avail_cash = float(state["cash_ml"])
+        for row in elig.itertuples(index=False):
+            if ml_free <= 0 or avail_cash < base_slot * 0.25:
+                break
+            if row.symbol in held_ml or sec_ml.get(row.sector, 0) >= int(cfg["ml_max_per_sector"]):
+                continue
+            alloc = min(base_slot, avail_cash)
+            ref_c = float(row.ref_close)
+            est_qty = int(alloc // (ref_c * (1.0 + 0.0012 + slip)))
+            if est_qty <= 0:
+                continue
+            state["pending_buys"].append(
+                {
+                    "sleeve": SLEEVE_ML,
+                    "symbol": row.symbol,
+                    "sector": row.sector,
+                    "signal_date": dt_str,
+                    "ref_close": round(ref_c, 2),
+                    "est_qty": est_qty,
+                    "alloc_cash": round(alloc, 2),
+                    "score": round(float(row.p_hit), 4),
+                }
+            )
+            held_ml.add(row.symbol)
+            sec_ml[row.sector] = sec_ml.get(row.sector, 0) + 1
+            avail_cash -= alloc
+            ml_free -= 1
+
+    # 4B. Queue next-open BUYs for Sleeve B (Mom V4)
+    mom_staying = [p for p in mom_open_all if not p.get("exit_next_open")]
+    mom_exiting = [p for p in mom_open_all if p.get("exit_next_open")]
+    mom_free = int(cfg["mom_max_positions"]) - len(mom_staying)
+    if mom_free > 0 and dt in nifty_above_50 and dt in mom_by_date:
+        day_m = mom_by_date[dt]
+        elig = day_m[day_m["med_to_20_cr"].fillna(float(cfg["min_turnover_cr_mom"])) >= float(cfg["min_turnover_cr_mom"])]
+        blocked = {p["symbol"] for p in mom_open_all}
+        sec_m: dict[str, int] = {}
+        for p in mom_staying:
+            sec_m[p["sector"]] = sec_m.get(p["sector"], 0) + 1
+        est_proceeds = sum(
+            max(0.0, (int(p["qty"]) * float(p["last_close"])) - calc_sell_cost(int(p["qty"]) * float(p["last_close"]), slip, dp_charge))
+            for p in mom_exiting
+        ) + sum(
+            max(0.0, (int(p["pending_trim_qty"]) * float(p["last_close"])) - calc_sell_cost(int(p["pending_trim_qty"]) * float(p["last_close"]), slip, dp_charge))
+            for p in mom_staying
+            if int(p.get("pending_trim_qty", 0)) > 0
+        )
+        base_slot = nav_mom / int(cfg["mom_max_positions"])
+        avail_cash = float(state["cash_mom"]) + est_proceeds
+        for row in elig.itertuples(index=False):
+            if mom_free <= 0 or avail_cash < base_slot * 0.25:
+                break
+            if row.symbol in blocked or sec_m.get(row.sector, 0) >= int(cfg["mom_max_per_sector"]):
+                continue
+            alloc = min(base_slot, avail_cash)
+            ref_c = float(row.close)
+            est_qty = int(alloc // (ref_c * (1.0 + 0.0012 + slip)))
+            if est_qty <= 0:
+                continue
+            state["pending_buys"].append(
+                {
+                    "sleeve": SLEEVE_MOM,
+                    "symbol": row.symbol,
+                    "sector": row.sector,
+                    "signal_date": dt_str,
+                    "ref_close": round(ref_c, 2),
+                    "est_qty": est_qty,
+                    "alloc_cash": round(alloc, 2),
+                    "score": round(float(row.mom_score), 2),
+                }
+            )
+            blocked.add(row.symbol)
+            sec_m[row.sector] = sec_m.get(row.sector, 0) + 1
+            avail_cash -= alloc
+            mom_free -= 1
+
+    state["cash_ml"] = round(float(state["cash_ml"]), 2)
+    state["cash_mom"] = round(float(state["cash_mom"]), 2)
+    state["last_processed_date"] = dt_str
+
+
+def save_outputs(state: dict, shadow_dir: Path) -> None:
+    shadow_dir.mkdir(parents=True, exist_ok=True)
+    (shadow_dir / "shadow_state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    pd.DataFrame(state["open_positions"]).to_csv(shadow_dir / "shadow_open_positions.csv", index=False)
+    pd.DataFrame(state["closed_trades"]).to_csv(shadow_dir / "shadow_trades.csv", index=False)
+    pd.DataFrame(state["equity_curve"]).to_csv(shadow_dir / "shadow_equity_curve.csv", index=False)
+    pd.DataFrame(state["rebalances"]).to_csv(shadow_dir / "shadow_rebalances.csv", index=False)
+
+    pending_sells = [
+        {
+            "sleeve": p["sleeve"],
+            "symbol": p["symbol"],
+            "qty": p["qty"],
+            "reason": p.get("exit_reason"),
+            "last_close": p.get("last_close"),
+            "cushion_stage": p.get("cushion_stage", 0),
+        }
+        for p in state["open_positions"]
+        if p.get("exit_next_open")
+    ]
+    pending_trims = [
+        {
+            "sleeve": p["sleeve"],
+            "symbol": p["symbol"],
+            "trim_qty": p["pending_trim_qty"],
+            "keep_qty": int(p["qty"]) - int(p["pending_trim_qty"]),
+            "reason": "pos_cap_trim (20% sleeve cap)",
+            "last_close": p.get("last_close"),
+        }
+        for p in state["open_positions"]
+        if not p.get("exit_next_open") and int(p.get("pending_trim_qty", 0)) > 0
+    ]
+    actions = {
+        "as_of_date": state["last_processed_date"],
+        "strategy": state["strategy"],
+        "pending_sells_next_open": pending_sells,
+        "pending_cap_trims_next_open": pending_trims,
+        "pending_buys_next_open": state["pending_buys"],
     }
-
-
-HTML_TEMPLATE = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Shadow V4 — Paper Portfolio Console</title>
-<style>
-:root{
-  --bg:#ffffff;--surf:#ffffff;--fg:#2f3440;--mut:#737987;--line:#e6e8ec;--empty:#f0f1f3;
-  --acc:#1d5fd0;--up:#16803c;--dn:#d6402b;--warn:#b45309;--purp:#6d28d9;
-  --g1:#bdebbd;--g2:#7fd87f;--g3:#2fbf3f;--r1:#ffc1bc;--r2:#ff7d78;--r3:#e91d12;
-  --pill-bg:#f3f4f6;--f:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
-  color-scheme:light;
-}
-@media(prefers-color-scheme:dark){
-  :root:not([data-theme="light"]){
-    --bg:#15171c;--surf:#1a1d24;--fg:#e4e6eb;--mut:#969cab;--line:#2c3039;--empty:#252932;
-    --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;--purp:#c084fc;
-    --g1:#1f4a2c;--g2:#2c8044;--g3:#4cd46a;--r1:#58282a;--r2:#a63b37;--r3:#ff544a;
-    --pill-bg:#232732;color-scheme:dark;
-  }
-}
-:root[data-theme="dark"]{
-  --bg:#15171c;--surf:#1a1d24;--fg:#e4e6eb;--mut:#969cab;--line:#2c3039;--empty:#252932;
-  --acc:#6c9cff;--up:#4cc774;--dn:#ff7664;--warn:#fbbf24;--purp:#c084fc;
-  --g1:#1f4a2c;--g2:#2c8044;--g3:#4cd46a;--r1:#58282a;--r2:#a63b37;--r3:#ff544a;
-  --pill-bg:#232732;color-scheme:dark;
-}
-*{box-sizing:border-box}
-body{
-  margin:0;background:var(--bg);color:var(--fg);font:13.5px/1.45 var(--f);
-  font-variant-numeric:tabular-nums;
-  padding-top:max(24px,env(safe-area-inset-top,0px));
-  padding-bottom:max(36px,env(safe-area-inset-bottom,0px));
-  padding-left:max(16px,env(safe-area-inset-left,0px));
-  padding-right:max(16px,env(safe-area-inset-right,0px));
-}
-main{max-width:1160px;margin:auto;display:flex;flex-direction:column;gap:22px}
-header{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap}
-h1{font-size:21px;font-weight:600;margin:0 0 4px;letter-spacing:-.01em}
-h2{font-size:14.5px;font-weight:600;margin:0 0 10px}
-.mut{color:var(--mut)}.up{color:var(--up);font-weight:500}.dn{color:var(--dn);font-weight:500}
-.warn{color:var(--warn);font-weight:500}.purp{color:var(--purp);font-weight:500}
-.notice{
-  font-size:12px;color:var(--mut);border:1px solid var(--line);border-left:3px solid var(--acc);
-  border-radius:4px;padding:8px 12px;background:var(--surf);
-}
-.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.controls{display:flex;flex-direction:column;gap:8px}
-button{
-  font:inherit;font-size:12.5px;color:var(--fg);background:none;
-  border:1px solid var(--line);border-radius:4px;padding:5px 11px;cursor:pointer;
-}
-button:hover{border-color:var(--mut)}
-button[aria-pressed="true"]{border-color:var(--acc);color:var(--acc);font-weight:600}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
-.cards div{border:1px solid var(--line);border-radius:4px;padding:11px 13px;background:var(--surf)}
-.cards .lbl{font-size:11.5px;color:var(--mut);display:block}
-.cards b{display:block;font-size:18px;font-weight:600;margin-top:5px}
-.cards .sub{font-size:11px;color:var(--mut);display:block;margin-top:3px}
-.scroll{overflow-x:auto}
-#cal{display:flex;gap:9px;padding-bottom:4px;width:max-content}
-.m{display:grid;grid-template-rows:repeat(7,13px);grid-auto-flow:column;grid-auto-columns:13px;gap:3px}
-.c{width:13px;height:13px;background:var(--empty);border:0;padding:0;border-radius:1px}
-button.c{cursor:pointer}.c.x{visibility:hidden}.c.sel{outline:2px solid var(--acc)}
-.ml{font-size:11px;color:var(--mut);margin-top:6px;text-transform:uppercase}
-#info{min-height:1.4em;margin-top:8px;font-size:12.5px}
-table{border-collapse:collapse;width:100%;font-size:12px;white-space:nowrap}
-th,td{padding:7px 6px;text-align:right;border-bottom:1px solid var(--line)}
-th{color:var(--mut);font-weight:500;font-size:11.5px}
-th:first-child,td:first-child,th.l,td.l{text-align:left}
-.pill{
-  display:inline-block;padding:1px 6px;border-radius:3px;font-size:11px;
-  font-weight:600;background:var(--pill-bg);border:1px solid var(--line);
-}
-.pill.s0{color:var(--warn)}.pill.s1{color:var(--acc)}.pill.s2{color:var(--up)}
-.pill.ml{color:var(--acc)}.pill.exit{color:var(--dn);margin-left:4px}.pill.trim{color:var(--purp);margin-left:4px}
-.subline{display:block;font-size:10.5px;color:var(--mut);font-weight:400}
-</style>
-</head>
-<body>
-<main>
-  <header>
-    <div>
-      <h1>Shadow V4 Paper Portfolio Console</h1>
-      <div class="mut" id="subtitle"></div>
-    </div>
-    <button id="themeBtn" type="button">Dark mode</button>
-  </header>
-
-  <div class="notice" id="isoBanner"></div>
-
-  <div class="controls">
-    <div class="bar" id="mode"></div>
-    <div class="bar" id="years"></div>
-    <div class="bar" id="sl"></div>
-  </div>
-
-  <div class="cards" id="cards"></div>
-
-  <section id="actSec">
-    <h2 id="ah">Next-morning 9:15 AM shadow action queue</h2>
-    <div class="scroll"><table id="act"></table></div>
-  </section>
-
-  <section>
-    <h2 id="oh"></h2>
-    <div class="scroll"><table id="op"></table></div>
-  </section>
-
-  <section>
-    <h2 id="ct"></h2>
-    <div class="scroll"><div id="cal"></div></div>
-    <div id="info" class="mut" aria-live="polite"></div>
-  </section>
-
-  <section>
-    <h2>Month wise, quarter wise and year wise</h2>
-    <div class="bar" id="qv" style="margin-bottom:10px"></div>
-    <div class="scroll"><table id="mat"></table></div>
-  </section>
-
-  <section>
-    <h2 id="tt"></h2>
-    <div class="scroll"><table id="tr"></table></div>
-  </section>
-</main>
-
-<script>
-const DATA = __PAYLOAD_JSON__;
-const T = DATA.trades;
-const O = DATA.open;
-const M = DATA.meta;
-const A = DATA.actions;
-const MN = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
-
-let fy = true, yr = null, sl = "All", day = null, mon = null, qm = false;
-const $ = id => document.getElementById(id);
-const esc = s => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-const inr = v => (v < 0 ? "-" : "") + "₹" + Math.abs(v).toLocaleString("en-IN", {maximumFractionDigits: 0});
-const px = v => v === null || v === undefined ? "–" : "₹" + Number(v).toLocaleString("en-IN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
-const col = v => `<span class="${v < 0 ? 'dn' : 'up'}">${inr(v)}</span>`;
-const colPct = v => `<span class="${v < 0 ? 'dn' : 'up'}">${v >= 0 ? '+' : ''}${v.toFixed(2)}%</span>`;
-const yOf = d => { const y = +d.slice(0,4), m = +d.slice(5,7); return fy && m < 4 ? y - 1 : y; };
-const yl = y => fy ? `FY ${y}-${String(y+1).slice(2)}` : String(y);
-const sumPnl = a => a.reduce((s, t) => s + t[7], 0);
-const nice = d => d && d.length >= 10 ? `${+d.slice(8,10)} ${MN[+d.slice(5,7)-1]} ${d.slice(0,4)}` : (d || "–");
-
-function initTheme(){
-  const btn = $("themeBtn");
-  const curDark = () => {
-    const dt = document.documentElement.getAttribute("data-theme");
-    if(dt) return dt === "dark";
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  };
-  const sync = () => { btn.textContent = curDark() ? "Light mode" : "Dark mode"; };
-  btn.onclick = () => {
-    document.documentElement.setAttribute("data-theme", curDark() ? "light" : "dark");
-    sync();
-  };
-  sync();
-}
-
-function btns(id, items, cur, fn){
-  $(id).innerHTML = "";
-  for(const [v, l] of items){
-    const b = document.createElement("button");
-    b.textContent = l;
-    b.setAttribute("aria-pressed", v === cur);
-    b.onclick = () => { fn(v); render(); };
-    $(id).append(b);
-  }
-}
-
-function stageBadge(o){
-  if(o.sleeve === "ML 22d"){
-    return `<span class="pill ml">ML Day ${o.days_held}/22</span>`;
-  }
-  if(o.stage === 2) return `<span class="pill s2">Stage 2 · 50d Trail</span>`;
-  if(o.stage === 1) return `<span class="pill s1">Stage 1 · 25d Trail</span>`;
-  return `<span class="pill s0">Stage 0 · &lt;+20%</span>`;
-}
-
-function stopCell(o){
-  if(o.sleeve === "ML 22d"){
-    return `${px(o.stop_px)}<span class="subline">-8% Hard SL</span>`;
-  }
-  if(o.stage === 2){
-    const trail = o.low50 !== null ? `${px(o.low50)}<span class="subline">50d Low (SL ${px(o.stop_px)})</span>`
-                                   : `${px(o.stop_px)}<span class="subline">-8% Hard SL</span>`;
-    return trail;
-  }
-  if(o.stage === 1){
-    const trail = o.low25 !== null ? `${px(o.low25)}<span class="subline">25d Low (SL ${px(o.stop_px)})</span>`
-                                   : `${px(o.stop_px)}<span class="subline">-8% Hard SL</span>`;
-    return trail;
-  }
-  const s50 = o.sma50 !== null ? `50D ${px(o.sma50)} · SF45` : "50 DMA · SF45";
-  return `${px(o.stop_px)}<span class="subline">-8% SL · ${s50}</span>`;
-}
-
-function targetCell(o){
-  if(o.sleeve === "ML 22d"){
-    return `${px(o.target_px)}<span class="subline">+20% Target</span>`;
-  }
-  if(o.stage === 0){
-    const stg1 = o.entry_px * 1.20;
-    return `${px(stg1)}<span class="subline">Stage 1 (+20% net)</span>`;
-  }
-  if(o.stage === 1){
-    const stg2 = o.entry_px * 1.50;
-    return `${px(stg2)}<span class="subline">Stage 2 (+50% net)</span>`;
-  }
-  return `<span class="up">Trailing open</span><span class="subline">20% sleeve cap trim</span>`;
-}
-
-function renderActions(){
-  const rows = [];
-  for(const s of (A.sells || [])){
-    if(sl !== "All" && s.sleeve !== sl) continue;
-    rows.push(`<tr><td class="l"><span class="dn">SELL OPEN</span></td><td class="l"><b>${esc(s.symbol)}</b></td><td class="l">${esc(s.sleeve)}</td><td>${s.qty}</td><td>${px(s.last_close)}</td><td class="l">Stage ${s.cushion_stage ?? 0}</td><td class="l">${esc(s.reason)}</td></tr>`);
-  }
-  for(const t of (A.trims || [])){
-    if(sl !== "All" && t.sleeve !== sl) continue;
-    rows.push(`<tr><td class="l"><span class="purp">CAP TRIM</span></td><td class="l"><b>${esc(t.symbol)}</b></td><td class="l">${esc(t.sleeve)}</td><td>${t.trim_qty} (keep ${t.keep_qty})</td><td>${px(t.last_close)}</td><td class="l">20% Cap</td><td class="l">${esc(t.reason)}</td></tr>`);
-  }
-  for(const b of (A.buys || [])){
-    if(sl !== "All" && b.sleeve !== sl) continue;
-    const estSl = b.ref_close ? px(b.ref_close * 0.92) : "–";
-    const estTgt = b.sleeve === "ML 22d" && b.ref_close ? `Tgt ${px(b.ref_close * 1.20)}` : "Stage 0 → 25d/50d";
-    rows.push(`<tr><td class="l"><span class="up">BUY OPEN</span></td><td class="l"><b>${esc(b.symbol)}</b></td><td class="l">${esc(b.sleeve)}</td><td>~${b.est_qty}</td><td>${px(b.ref_close)}</td><td class="l">SL ${estSl}</td><td class="l">${estTgt} · Alloc ${inr(b.alloc_cash)}</td></tr>`);
-  }
-  $("ah").textContent = `Next-morning 9:15 AM shadow action queue (${rows.length})`;
-  $("act").innerHTML = "<tr><th class='l'>Action</th><th class='l'>Symbol</th><th class='l'>Strategy</th><th>Qty</th><th>Ref Close</th><th class='l'>Risk / Stage</th><th class='l'>Details</th></tr>"
-    + (rows.length ? rows.join("") : `<tr><td colspan="7" class="l mut">No pending shadow orders queued for next Open.</td></tr>`);
-}
-
-function render(){
-  $("subtitle").textContent = `Finalized 2Stg_20D25_50D50_Cap20 (50% ML 22d / 50% Mom V4), ${nice(M.start_date)} to ${nice(M.as_of)}. Paper-trading shadow log — not broker records, not SEBI-registered advisory.`;
-  const liveTxt = M.live_ref
-    ? `Current live baseline untouched: ${inr(M.live_ref.nav)} as of ${nice(M.live_ref.date)} (${esc(M.live_ref.file)}).`
-    : `Current live tracker & live trades untouched (isolated in artifacts/shadow_v4/).`;
-  $("isoBanner").innerHTML = `<b>Isolated Shadow Paper Mode:</b> ${liveTxt} Closed trades booked on exit date; open positions marked at last close before exit costs.`;
-
-  const all = T.filter(t => sl === "All" || t[0] === sl);
-  const ysSet = new Set(T.map(t => yOf(t[4])));
-  ysSet.add(yOf(M.as_of));
-  const ys = [...ysSet].sort((a,b) => a - b);
-  if(!ys.includes(yr)) yr = ys.at(-1);
-
-  btns("mode", [[true,"Financial year (Apr–Mar)"],[false,"Calendar year"]], fy, v => { fy = v; yr = day = mon = null; });
-  btns("years", ys.map(y => [y, yl(y)]), yr, v => { yr = v; day = mon = null; });
-  btns("sl", [["All","All strategies"],["ML 22d","ML 22d"],["Mom V4","Mom V4"]], sl, v => { sl = v; day = mon = null; });
-  btns("qv", [[false,"Monthly"],[true,"Quarterly"]], qm, v => { qm = v; mon = null; });
-
-  const oo = O.filter(o => sl === "All" || o.sleeve === sl);
-  const unrealOf = o => (o.last_px - o.entry_px) * o.qty - o.buy_cost;
-  const U = oo.reduce((s, o) => s + unrealOf(o), 0);
-
-  const cur = all.filter(t => yOf(t[4]) === yr);
-  const D = {};
-  cur.forEach(t => D[t[4]] = (D[t[4]] || 0) + t[7]);
-  const dv = Object.values(D), wDays = dv.filter(v => v > 0).length;
-  const cost = cur.reduce((s, t) => s + (t[10] || 0), 0);
-  const totRetPct = M.initial_capital > 0 ? ((M.nav / M.initial_capital) - 1) * 100 : 0;
-
-  const card = (l, v, sub="") => `<div><span class="lbl">${l}</span><b>${v}</b>${sub ? `<span class="sub">${sub}</span>` : ""}</div>`;
-  $("cards").innerHTML =
-    card("Shadow NAV", col(M.nav), `${totRetPct >= 0 ? "+" : ""}${totRetPct.toFixed(2)}% · DD ${M.max_dd_pct.toFixed(2)}%`)
-    + card("Net realised, " + yl(yr), col(sumPnl(cur)), `Costs: ${inr(cost)}`)
-    + card("All years realised", col(sumPnl(all)), `Cash yield: ${inr(M.cash_yield_earned)}`)
-    + card("Unrealised, open", col(U), `${oo.length} open · Util ${M.utilization_pct.toFixed(1)}%`)
-    + card("Total incl. unrealised", col(sumPnl(all) + U), `ML ${inr(M.nav_ml)} · Mom ${inr(M.nav_mom)}`)
-    + card("Trades won", `${cur.filter(t => t[7] > 0).length} of ${cur.length}`, `Green/red days: ${wDays} / ${dv.length - wDays}`)
-    + card("Best / worst exit day", dv.length ? `${col(Math.max(...dv))}` : "–", dv.length ? `Worst: ${inr(Math.min(...dv))}` : "No exits in period");
-
-  renderActions();
-
-  // Open Positions Table with Stage, Stop Loss / Active Trail, and Target / Next Stage
-  $("oh").textContent = `Open shadow positions, unrealised as of ${nice(M.as_of)} (${oo.length})`;
-  const openRows = oo.slice().sort((a,b) => unrealOf(b) - unrealOf(a)).map(o => {
-    const upnl = unrealOf(o);
-    const rpct = o.entry_px > 0 ? ((o.last_px / o.entry_px) - 1) * 100 : 0;
-    const flags = (o.exit_next_open ? `<span class="pill exit">EXIT OPEN</span>` : "")
-                + (!o.exit_next_open && o.pending_trim_qty > 0 ? `<span class="pill trim">TRIM ${o.pending_trim_qty}</span>` : "");
-    return `<tr>
-      <td class="l"><b>${esc(o.symbol)}</b>${flags}</td>
-      <td class="l">${esc(o.sleeve)}</td>
-      <td class="l">${stageBadge(o)}</td>
-      <td class="l">${nice(o.entry_date)}</td>
-      <td>${o.qty}</td>
-      <td>${px(o.entry_px)}</td>
-      <td>${px(o.last_px)}</td>
-      <td>${stopCell(o)}</td>
-      <td>${targetCell(o)}</td>
-      <td>${o.sleeve_wt.toFixed(1)}%</td>
-      <td>${colPct(rpct)}</td>
-      <td>${col(upnl)}</td>
-    </tr>`;
-  });
-  $("op").innerHTML =
-    "<tr><th class='l'>Symbol</th><th class='l'>Strategy</th><th class='l'>Stage</th><th class='l'>Entry date</th><th>Qty</th><th>Entry</th><th>Last close</th><th>Stop loss / Active trail</th><th>Target / Next stage</th><th>Sleeve wt</th><th>Return</th><th>Unrealised P&L</th></tr>"
-    + (openRows.length ? openRows.join("") + `<tr><td class="l"><b>Total</b></td><td colspan="10"></td><td><b>${col(U)}</b></td></tr>`
-                       : `<tr><td colspan="12" class="l mut">No open shadow positions yet.</td></tr>`);
-
-  // Daily P&L Heatmap Calendar
-  const abs = Object.values(D).map(Math.abs).sort((a,b) => a - b);
-  const q = p => abs.length ? abs[Math.floor(p * (abs.length - 1))] : 0;
-  const lo = q(0.5), hi = q(0.85);
-  $("ct").textContent = "Day wise realised P&L, " + yl(yr);
-  $("cal").innerHTML = "";
-  for(let i = 0; i < 12; i++){
-    const m = (fy ? i + 3 : i) % 12;
-    const y = fy && i > 8 ? yr + 1 : yr;
-    const wrap = document.createElement("div");
-    const g = document.createElement("div");
-    g.className = "m";
-    const off = (new Date(y, m, 1).getDay() + 6) % 7;
-    const n = new Date(y, m + 1, 0).getDate();
-    for(let k = 0; k < off; k++) g.insertAdjacentHTML("beforeend", '<span class="c x"></span>');
-    for(let d = 1; d <= n; d++){
-      const key = `${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
-      const v = D[key];
-      const c = document.createElement(v === undefined ? "span" : "button");
-      c.className = "c" + (day === key ? " sel" : "");
-      if(v !== undefined){
-        const a = Math.abs(v);
-        c.style.background = `var(--${v < 0 ? 'r' : 'g'}${a > hi ? 3 : a > lo ? 2 : 1})`;
-        const txt = `${nice(key)}: ${inr(v)}`;
-        c.title = txt;
-        c.setAttribute("aria-label", txt);
-        c.onclick = () => { day = key; mon = null; render(); };
-      }
-      g.append(c);
-    }
-    const l = document.createElement("div");
-    l.className = "ml";
-    l.textContent = `${MN[m]} ${String(y).slice(2)}`;
-    wrap.append(g, l);
-    $("cal").append(wrap);
-  }
-  $("info").innerHTML = day && D[day] !== undefined
-    ? `${nice(day)}: ${col(D[day])}`
-    : "Tap a coloured day to see its closed trades. Darker means a larger amount. Grey days had no exits.";
-
-  // Month-wise / Quarter-wise / Year-wise Matrix
-  const order = [...Array(12).keys()].map(i => fy ? (i + 3) % 12 : i);
-  const groups = qm ? [0,1,2,3].map(i => order.slice(i*3, i*3+3)) : order.map(m => [m]);
-  $("mat").innerHTML =
-    "<tr><th class='l'>Year</th>"
-    + groups.map((g,i) => `<th>${qm ? `Q${i+1} ${MN[g[0]]}–${MN[g[2]]}` : MN[g[0]]}</th>`).join("")
-    + "<th>Closed total</th><th>Open (unrealised)</th><th>Total incl. open</th></tr>"
-    + ys.map(y => {
-      const a = all.filter(t => yOf(t[4]) === y);
-      return `<tr><td class="l">${yl(y)}</td>`
-        + groups.map(g => {
-          const b = a.filter(t => g.includes(+t[4].slice(5,7) - 1));
-          return `<td>${b.length ? `<button data-y="${y}" data-g="${g.join(",")}" style="border:0;padding:0">${col(sumPnl(b))}</button>` : '<span class="mut">–</span>'}</td>`;
-        }).join("")
-        + `<td><b>${col(sumPnl(a))}</b></td>`
-        + `<td>${y === ys.at(-1) && oo.length ? col(U) : '<span class="mut">–</span>'}</td>`
-        + `<td><b>${col(sumPnl(a) + (y === ys.at(-1) ? U : 0))}</b></td></tr>`;
-    }).join("");
-  $("mat").querySelectorAll("button").forEach(b => {
-    b.onclick = () => {
-      yr = +b.dataset.y;
-      mon = b.dataset.g.split(",").map(Number);
-      day = null;
-      render();
-      $("tt").scrollIntoView({behavior: "smooth"});
-    };
-  });
-
-  // Closed Trades Table
-  const list = cur.filter(t => day ? t[4] === day : mon !== null ? mon.includes(+t[4].slice(5,7) - 1) : true).slice().reverse();
-  $("tt").textContent = `Trades closed ${day ? "on " + nice(day) : mon !== null ? "in " + (mon.length === 1 ? MN[mon[0]] : MN[mon[0]] + "–" + MN[mon.at(-1)]) + ", " + yl(yr) : "in " + yl(yr)} (${list.length})`;
-  $("tr").innerHTML =
-    "<tr><th class='l'>Symbol</th><th class='l'>Strategy</th><th class='l'>Stage</th><th>Qty</th><th class='l'>Entry date</th><th>Entry</th><th class='l'>Exit date</th><th>Exit</th><th class='l'>Reason</th><th>Net P&L</th></tr>"
-    + (list.length ? list.map(t => `<tr>
-        <td class="l"><b>${esc(t[1])}</b></td>
-        <td class="l">${esc(t[0])}</td>
-        <td class="l">${t[0] === "ML 22d" ? "ML" : "Stage " + (t[9] ?? 0)}</td>
-        <td>${t[2]}</td>
-        <td class="l">${nice(t[3])}</td>
-        <td>${px(t[5])}</td>
-        <td class="l">${nice(t[4])}</td>
-        <td>${px(t[6])}</td>
-        <td class="l">${esc(t[8])}</td>
-        <td>${col(t[7])}</td>
-      </tr>`).join("")
-      : `<tr><td colspan="10" class="l mut">No closed trades in this selection.</td></tr>`);
-}
-
-initTheme();
-render();
-</script>
-</body>
-</html>
-"""
+    (shadow_dir / "shadow_daily_actions.json").write_text(json.dumps(actions, indent=2), encoding="utf-8")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build Professional Console-Style Shadow V4 Dashboard.")
-    parser.add_argument("--shadow-dir", default=str(SHADOW_DIR))
-    parser.add_argument("--out", default=None, help="Output HTML path (default <shadow-dir>/shadow_dashboard.html)")
+    parser = argparse.ArgumentParser(description="Parallel Shadow Paper-Tracker (Finalized V4: 2Stg_20D25_50D50_Cap20).")
+    parser.add_argument("--shadow-dir", default=str(SHADOW_DIR), help="Isolated output folder (default artifacts/shadow_v4)")
+    parser.add_argument("--start-date", default=None, help="Initial shadow start date (YYYY-MM-DD; defaults to latest signal date)")
+    parser.add_argument("--capital", type=float, default=500_000.0, help="Initial paper capital in INR")
+    parser.add_argument("--reset-shadow", action="store_true", help="Reset ONLY shadow_v4 state (never affects live trades)")
     args = parser.parse_args()
 
     shadow_dir = Path(args.shadow_dir)
-    out_path = Path(args.out) if args.out else (shadow_dir / "shadow_dashboard.html")
+    state_path = shadow_dir / "shadow_state.json"
+    if args.reset_shadow and state_path.exists():
+        state_path.unlink()
 
-    payload = build_payload(shadow_dir)
-    payload_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
-    html_doc = HTML_TEMPLATE.replace("__PAYLOAD_JSON__", payload_json)
+    cfg = {**DEFAULT_CFG, "initial_capital": float(args.capital)}
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html_doc, encoding="utf-8")
-    print(f"Professional Shadow V4 dashboard written to {out_path} ({len(html_doc):,} bytes)")
+    signals_df = normalize_dates(pd.read_parquet(SIGNALS_PARQUET))
+    bench_df = normalize_dates(pd.read_parquet(BENCHMARK_PARQUET)).sort_values("date").reset_index(drop=True)
+    bench_df["sma50"] = bench_df["close"].rolling(50, min_periods=50).mean()
+    nifty_above_50 = set(bench_df.loc[bench_df["close"] > bench_df["sma50"], "date"])
+
+    all_dates = sorted(signals_df["date"].unique())
+    if not all_dates:
+        raise ValueError("No dates found in daily_signals.parquet")
+
+    default_start = str(pd.Timestamp(all_dates[-1]).date())
+    state = load_or_init_state(state_path, cfg, start_date=args.start_date or default_start)
+
+    last_done = pd.Timestamp(state["last_processed_date"]) if state.get("last_processed_date") else None
+    if last_done is not None:
+        dates_to_run = [d for d in all_dates if d > last_done]
+    else:
+        st = pd.Timestamp(state["start_date"]).normalize()
+        dates_to_run = [d for d in all_dates if d >= st]
+
+    if not dates_to_run:
+        print(f"Shadow V4 already up to date through {state.get('last_processed_date')}. No changes made.")
+        save_outputs(state, shadow_dir)
+        return
+
+    sector_map = signals_df.drop_duplicates("symbol", keep="last").set_index("symbol")["sector"].to_dict()
+    symbols = sorted(set(signals_df["symbol"].unique()) | {p["symbol"] for p in state["open_positions"]})
+    ohlc_map, mom_by_date = load_market_snapshot(symbols, sector_map, set(dates_to_run))
+    sig_by_date = {
+        dt: grp.sort_values("ev_score", ascending=False)
+        for dt, grp in signals_df.loc[signals_df["date"].isin(dates_to_run)].groupby("date")
+    }
+
+    for dt in dates_to_run:
+        process_session(state, cfg, dt, nifty_above_50, sig_by_date, ohlc_map, mom_by_date)
+
+    save_outputs(state, shadow_dir)
+    last_eq = state["equity_curve"][-1]
+    print(
+        f"Shadow V4 updated through {last_eq['date']} (+{len(dates_to_run)} sessions) | "
+        f"NAV: ₹{last_eq['nav']:,.2f} | Open: {last_eq['open_slots']} | "
+        f"Pending BUYs: {len(state['pending_buys'])}"
+    )
 
 
 if __name__ == "__main__":
