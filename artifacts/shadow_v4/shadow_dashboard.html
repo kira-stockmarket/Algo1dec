@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shadow V4 Paper Dashboard — 2Stg_20D25_50D50_Cap20</title>
+  <style>
+    :root { --bg:#080c14; --card:#101826; --border:#1f2a3d; --text:#f1f5f9; --muted:#94a3b8; --green:#00e676; --red:#f87171; --blue:#38bdf8; --amber:#fbbf24; --purple:#c084fc; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; padding:24px 18px 48px; line-height:1.5; }
+    .wrap { max-width:1220px; margin:0 auto; }
+    .banner { background:rgba(56,189,248,0.10); border:1px solid rgba(56,189,248,0.35); border-radius:10px; padding:12px 16px; margin-bottom:18px; font-size:0.88rem; color:#bae6fd; }
+    .head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:20px; }
+    h1 { font-size:1.6rem; }
+    .sub { color:var(--muted); font-size:0.9rem; }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-bottom:22px; }
+    .kpi { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:15px; }
+    .kpi .lbl { font-size:0.75rem; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); margin-bottom:4px; }
+    .kpi .val { font-size:1.35rem; font-weight:700; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; margin-bottom:20px; overflow-x:auto; }
+    .card h2 { font-size:1.05rem; margin-bottom:12px; color:#e2e8f0; }
+    ul.actions { list-style:none; display:flex; flex-direction:column; gap:8px; font-size:0.9rem; }
+    table { width:100%; border-collapse:collapse; font-size:0.86rem; }
+    th, td { padding:9px 10px; border-bottom:1px solid rgba(148,163,184,0.12); text-align:left; white-space:nowrap; }
+    th { color:var(--muted); font-size:0.76rem; text-transform:uppercase; }
+    .pos { color:var(--green); font-weight:600; }
+    .neg { color:var(--red); font-weight:600; }
+    .warn { color:var(--amber); font-weight:600; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:600; }
+    .pill.ml { background:rgba(56,189,248,0.16); color:var(--blue); }
+    .pill.s0 { background:rgba(251,191,36,0.16); color:var(--amber); }
+    .pill.s1 { background:rgba(56,189,248,0.16); color:var(--blue); }
+    .pill.s2 { background:rgba(0,230,118,0.16); color:var(--green); }
+    .pill.cap { background:rgba(192,132,252,0.18); color:var(--purple); margin-left:4px; }
+    .pill.exit { background:rgba(248,113,113,0.18); color:var(--red); margin-left:4px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="banner">
+      <strong>SHADOW PAPER-TRADING MODE (ISOLATED):</strong> Running finalized <code>2Stg_20D25_50D50_Cap20</code> in <code>artifacts/shadow_v4/</code>. Live baseline untouched (no live equity CSV auto-detected).
+    </div>
+
+    <div class="head">
+      <div>
+        <h1>Shadow V4 Paper Portfolio Dashboard</h1>
+        <div class="sub">As of 2026-12-11 &bull; 50% ML 22d (6 slots) + 50% Mom V4 (10 slots, 20% sleeve cap) &bull; Not SEBI-registered / Personal Research Log</div>
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><div class="lbl">Shadow NAV</div><div class="val pos">₹100,000.00</div><div class="sub">+0.00% since start</div></div>
+      <div class="kpi"><div class="lbl">ML 22d Sleeve</div><div class="val" style="color:var(--blue)">₹50,000.00</div><div class="sub">Cash: ₹50,000.00</div></div>
+      <div class="kpi"><div class="lbl">Mom V4 Sleeve</div><div class="val pos">₹50,000.00</div><div class="sub">Cash: ₹50,000.00</div></div>
+      <div class="kpi"><div class="lbl">Daily Max Drawdown</div><div class="val neg">0.00%</div><div class="sub">Utilization: 0.0%</div></div>
+      <div class="kpi"><div class="lbl">Open / Closed</div><div class="val">0 / 0</div><div class="sub">Cash Yield: ₹0.00</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Next-Morning 9:15 AM Shadow Action Queue</h2>
+      <ul class="actions"><li class='pos'><strong>BUY OPEN:</strong> CUPID (Mom V4) — Est 10 sh (~₹5,000.00) | Score: 2.47</li><li class='pos'><strong>BUY OPEN:</strong> LAURUSLABS (Mom V4) — Est 1 sh (~₹5,000.00) | Score: 1.75</li><li class='pos'><strong>BUY OPEN:</strong> WELSPUNLIV (Mom V4) — Est 17 sh (~₹5,000.00) | Score: 1.39</li><li class='pos'><strong>BUY OPEN:</strong> ETERNAL (Mom V4) — Est 12 sh (~₹5,000.00) | Score: 1.37</li><li class='pos'><strong>BUY OPEN:</strong> PVRINOX (Mom V4) — Est 3 sh (~₹5,000.00) | Score: 1.31</li><li class='pos'><strong>BUY OPEN:</strong> SONACOMS (Mom V4) — Est 5 sh (~₹5,000.00) | Score: 1.23</li><li class='pos'><strong>BUY OPEN:</strong> SAILIFE (Mom V4) — Est 2 sh (~₹5,000.00) | Score: 1.18</li><li class='pos'><strong>BUY OPEN:</strong> CYIENT (Mom V4) — Est 3 sh (~₹5,000.00) | Score: 1.17</li><li class='pos'><strong>BUY OPEN:</strong> PNB (Mom V4) — Est 33 sh (~₹5,000.00) | Score: 1.14</li><li class='pos'><strong>BUY OPEN:</strong> INDHOTEL (Mom V4) — Est 5 sh (~₹5,000.00) | Score: 1.13</li></ul>
+    </div>
+
+    <div class="card">
+      <h2>Open Shadow Positions (0)</h2>
+      <table>
+        <thead>
+          <tr><th>Symbol</th><th>Sleeve &amp; Stage</th><th>Entry</th><th>Days</th><th>Qty</th><th>Entry Px</th><th>Last Close</th><th>Active Stop / Trail</th><th>Sleeve Wt</th><th>Unrealised P&amp;L</th></tr>
+        </thead>
+        <tbody><tr><td colspan="10" style="text-align:center;color:#94a3b8;">No open shadow positions yet.</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Recent Closed Shadow Trades &amp; Cap Trims (Last 25)</h2>
+      <table>
+        <thead>
+          <tr><th>Exit Date</th><th>Symbol</th><th>Sleeve</th><th>Stage</th><th>Reason</th><th>Hold</th><th>Net P&amp;L</th></tr>
+        </thead>
+        <tbody><tr><td colspan="7" style="text-align:center;color:#94a3b8;">No closed shadow trades yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,108 @@
+{
+  "as_of_date": "2026-12-11",
+  "strategy": "dual_sleeve_50_50_v4_2stg_cap20_shadow",
+  "pending_sells_next_open": [],
+  "pending_cap_trims_next_open": [],
+  "pending_buys_next_open": [
+    {
+      "sleeve": "Mom V4",
+      "symbol": "CUPID",
+      "sector": "Fast Moving Consumer Goods",
+      "signal_date": "2026-12-11",
+      "ref_close": 466.9,
+      "est_qty": 10,
+      "alloc_cash": 5000.0,
+      "score": 2.47
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "LAURUSLABS",
+      "sector": "Healthcare",
+      "signal_date": "2026-12-11",
+      "ref_close": 2737.0,
+      "est_qty": 1,
+      "alloc_cash": 5000.0,
+      "score": 1.75
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "WELSPUNLIV",
+      "sector": "Textiles",
+      "signal_date": "2026-12-11",
+      "ref_close": 284.2,
+      "est_qty": 17,
+      "alloc_cash": 5000.0,
+      "score": 1.39
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "ETERNAL",
+      "sector": "Consumer Services",
+      "signal_date": "2026-12-11",
+      "ref_close": 405.7,
+      "est_qty": 12,
+      "alloc_cash": 5000.0,
+      "score": 1.37
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "PVRINOX",
+      "sector": "Media Entertainment & Publication",
+      "signal_date": "2026-12-11",
+      "ref_close": 1649.1,
+      "est_qty": 3,
+      "alloc_cash": 5000.0,
+      "score": 1.31
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "SONACOMS",
+      "sector": "Automobile and Auto Components",
+      "signal_date": "2026-12-11",
+      "ref_close": 978.7,
+      "est_qty": 5,
+      "alloc_cash": 5000.0,
+      "score": 1.23
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "SAILIFE",
+      "sector": "Healthcare",
+      "signal_date": "2026-12-11",
+      "ref_close": 2047.3,
+      "est_qty": 2,
+      "alloc_cash": 5000.0,
+      "score": 1.18
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "CYIENT",
+      "sector": "Information Technology",
+      "signal_date": "2026-12-11",
+      "ref_close": 1423.6,
+      "est_qty": 3,
+      "alloc_cash": 5000.0,
+      "score": 1.17
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "PNB",
+      "sector": "Financial Services",
+      "signal_date": "2026-12-11",
+      "ref_close": 148.92,
+      "est_qty": 33,
+      "alloc_cash": 5000.0,
+      "score": 1.14
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "INDHOTEL",
+      "sector": "Consumer Services",
+      "signal_date": "2026-12-11",
+      "ref_close": 912.3,
+      "est_qty": 5,
+      "alloc_cash": 5000.0,
+      "score": 1.13
+    }
+  ]
+}
