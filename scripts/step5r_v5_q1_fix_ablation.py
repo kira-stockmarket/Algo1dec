@@ -1,21 +1,19 @@
 """
-Step 5R-3 — V5 Q1-2026 Forensic & Anti-Overfit Drawdown-Protection Ablation
+Step 5R-4 — V5 Final Confirmation & Plateau Lock-In (2021–2026)
 
-1. Prints a forensic breakdown of Q1 2026 on BASE_30d_T25_S08 (ML vs Mom V4 P&L,
-   exit reasons, avg breadth) so we see what actually caused the -₹15.20L loss.
-2. Tests 15 surgical, non-overfit defense levers on top of PLAT_30d_T25_S08:
-   - Group A (Adaptive MAE Gate)   : Tighten pred_mae to -0.085 ONLY when Nifty < 50DMA or Breadth < X%
-   - Group B (Universe Breadth)    : Use % of Nifty 500 stocks > 50DMA (internal breadth) instead of Nifty 50
-   - Group C (Drawdown Brake)      : Half-size or tighten MAE when portfolio DD <= -6% / -8%
-   - Group D (ML Profit-Lock Trail): Move ML stop to breakeven (0%) once EOD close >= +12% or +15%
-   - Group E (Clean Combos)        : Pair the best orthogonal defenses (Adaptive MAE + Profit-Lock)
+Combines the two winning anti-overfit levers from Step 5R-3:
+  1. DD_lt6pct_MAE085 : Auto-tighten ML pred_mae to -0.085 when portfolio DD <= -6%
+  2. BR_Mom_Gate_gt35 : Require Nifty-500 universe breadth (% > 50 DMA) >= 35% for Mom V4 buys
 
-Strict Anti-Overfit Rule:
-   A fix only wins if it slashes Q1 2026 loss / neg_q WITHOUT sacrificing 2021–23 & 2024–26 CAGR.
+Tests the primary V5 candidate (`V5_CAND_DD6_BR35`) against:
+  - V4 baseline (`22d / 20% / 8%`)
+  - V5 barrier baseline (`30d / 25% / 8%`)
+  - Solo levers (`SOLO_DD6_MAE085`, `SOLO_BR_Mom35`)
+  - Full neighbourhood plateau (DD -5%/-7%/-8%, Mom breadth 30%/40%, MAE -0.088, 25d/22%)
 
 ISOLATION GUARANTEE:
   - Strictly READ-ONLY on `data/`.
-  - Writes ONLY `artifacts/step5r_v5_q1_fix_ablation.csv`.
+  - Writes ONLY `artifacts/step5r_v5_q1_fix_ablation.csv` (reuses existing workflow).
 """
 
 from __future__ import annotations
@@ -64,41 +62,30 @@ BASE_CFG = {
     # Execution costs
     "slippage_one_way": 0.0015,
     "dp_charge": 15.93,
-    # Q1-fix levers (all OFF by default = PLAT_30d_T25_S08)
-    "adaptive_mae_nifty": None,     # e.g. -0.085 when Nifty < 50DMA
-    "adaptive_mae_breadth": None,   # tuple (breadth_thresh, mae_limit), e.g. (0.40, -0.085)
-    "breadth_half_thresh": None,    # half-size ML when universe breadth < thresh
-    "breadth_pause_thresh": None,   # pause ML when universe breadth < thresh (e.g. 0.25)
-    "mom_breadth_min": None,        # also require universe breadth >= thresh for Mom V4 buys
-    "dd_brake_thresh": None,        # portfolio DD threshold (e.g. -0.06) to trigger brake
-    "dd_brake_mode": None,          # "half" or "mae085"
-    "ml_be_trigger": None,          # e.g. 0.12 -> once EOD close >= entry*(1+0.12), raise stop to entry*(1+be_lock)
-    "ml_be_lock": 0.0,              # 0.0 = breakeven
-    "ml_global_mae": None,          # override global max_mae_limit (e.g. -0.088)
+    # Confirmation levers
+    "dd_brake_thresh": None,   # e.g. -0.06
+    "dd_brake_mae": -0.085,    # MAE limit when DD brake is active
+    "mom_breadth_min": None,   # e.g. 0.35
 }
 
 EXPERIMENTS = [
-    ("0_Base",    "BASE_30d_T25_S08",         {}),
-    # A. Adaptive MAE Gate (keep -9.5% in bull, tighten to -8.5% in stress)
-    ("A_AdapMAE", "AMAE_Nifty50_085",         {"adaptive_mae_nifty": -0.085}),
-    ("A_AdapMAE", "AMAE_Breadth40_085",       {"adaptive_mae_breadth": (0.40, -0.085)}),
-    ("A_AdapMAE", "AMAE_Breadth35_085",       {"adaptive_mae_breadth": (0.35, -0.085)}),
-    ("A_AdapMAE", "AMAE_Global_088",          {"ml_global_mae": -0.088}),
-    # B. Internal Universe Breadth (% of Nifty 500 > 50 DMA)
-    ("B_Breadth", "BR_ML_Half_lt35",          {"breadth_half_thresh": 0.35}),
-    ("B_Breadth", "BR_ML_Pause_lt25",         {"breadth_pause_thresh": 0.25}),
-    ("B_Breadth", "BR_Mom_Gate_gt35",         {"mom_breadth_min": 0.35}),
-    # C. Portfolio Drawdown Brake (self-healing when NAV drops from peak)
-    ("C_DDBrake", "DD_lt6pct_HalfML",         {"dd_brake_thresh": -0.06, "dd_brake_mode": "half"}),
-    ("C_DDBrake", "DD_lt6pct_MAE085",         {"dd_brake_thresh": -0.06, "dd_brake_mode": "mae085"}),
-    ("C_DDBrake", "DD_lt8pct_MAE085",         {"dd_brake_thresh": -0.08, "dd_brake_mode": "mae085"}),
-    # D. ML Breakeven / Profit-Lock Stop (stops +12%/+15% winners turning into -8% losers)
-    ("D_ProfLck", "ML_BE_at_12pct",           {"ml_be_trigger": 0.12, "ml_be_lock": 0.00}),
-    ("D_ProfLck", "ML_BE_at_15pct",           {"ml_be_trigger": 0.15, "ml_be_lock": 0.00}),
-    # E. Orthogonal Combos (Adaptive MAE + Breakeven / DD Brake)
-    ("E_Combo",   "CMB_AMAE_Br40_BE12",       {"adaptive_mae_breadth": (0.40, -0.085), "ml_be_trigger": 0.12, "ml_be_lock": 0.00}),
-    ("E_Combo",   "CMB_AMAE_N50_BE15",        {"adaptive_mae_nifty": -0.085, "ml_be_trigger": 0.15, "ml_be_lock": 0.00}),
-    ("E_Combo",   "CMB_DD6_MAE085_BE15",      {"dd_brake_thresh": -0.06, "dd_brake_mode": "mae085", "ml_be_trigger": 0.15, "ml_be_lock": 0.00}),
+    # Baselines & Solo levers
+    ("0_Ref",     "V4_BASE_22d_T20_S08",  {"horizon_sessions": 22, "target_pct": 0.20}),
+    ("0_Ref",     "V5_BASE_30d_T25_S08",  {}),
+    ("1_Solo",    "SOLO_DD6_MAE085",      {"dd_brake_thresh": -0.06, "dd_brake_mae": -0.085}),
+    ("1_Solo",    "SOLO_BR_Mom35",        {"mom_breadth_min": 0.35}),
+    # Primary V5 Candidate
+    ("2_Cand",    "V5_CAND_DD6_BR35",     {"dd_brake_thresh": -0.06, "dd_brake_mae": -0.085, "mom_breadth_min": 0.35}),
+    # Plateau check around DD threshold (-5%, -7%, -8%)
+    ("3_Plateau", "PLAT_DD5_BR35",        {"dd_brake_thresh": -0.05, "dd_brake_mae": -0.085, "mom_breadth_min": 0.35}),
+    ("3_Plateau", "PLAT_DD7_BR35",        {"dd_brake_thresh": -0.07, "dd_brake_mae": -0.085, "mom_breadth_min": 0.35}),
+    ("3_Plateau", "PLAT_DD8_BR35",        {"dd_brake_thresh": -0.08, "dd_brake_mae": -0.085, "mom_breadth_min": 0.35}),
+    # Plateau check around Mom breadth (30%, 40%) & brake MAE (-0.088)
+    ("3_Plateau", "PLAT_DD6_BR30",        {"dd_brake_thresh": -0.06, "dd_brake_mae": -0.085, "mom_breadth_min": 0.30}),
+    ("3_Plateau", "PLAT_DD6_BR40",        {"dd_brake_thresh": -0.06, "dd_brake_mae": -0.085, "mom_breadth_min": 0.40}),
+    ("3_Plateau", "PLAT_DD6_MAE088_BR35", {"dd_brake_thresh": -0.06, "dd_brake_mae": -0.088, "mom_breadth_min": 0.35}),
+    # Cross-check on neighbour barrier (25d / 22% / 8%)
+    ("3_Plateau", "ALT_25d_T22_DD6_BR35", {"horizon_sessions": 25, "target_pct": 0.22, "dd_brake_thresh": -0.06, "dd_brake_mae": -0.085, "mom_breadth_min": 0.35}),
 ]
 
 
@@ -328,8 +315,7 @@ def run_experiment(
     ohlc_map: dict,
     mom_by_date: dict[pd.Timestamp, pd.DataFrame],
     cash_yield_pa: float,
-    return_trades: bool = False,
-):
+) -> tuple[dict, dict[int, float]]:
     cfg = {**BASE_CFG, **overrides}
     slip = float(cfg["slippage_one_way"])
     dp_charge = float(cfg["dp_charge"])
@@ -451,7 +437,6 @@ def run_experiment(
                     "buy_cost": bc,
                     "stop_px": open_px * (1.0 - stop_pct),
                     "target_px": tgt_px,
-                    "be_armed": False,
                     "days_held": 0,
                     "last_close": open_px,
                     "cushion_stage": 0,
@@ -483,11 +468,11 @@ def run_experiment(
                     exit_px, reason = pos["target_px"], "target"
             else:
                 if o <= pos["stop_px"]:
-                    exit_px, reason = o, ("be_stop_gap" if pos.get("be_armed") else "stop_gap")
+                    exit_px, reason = o, "stop_gap"
                 elif pos["target_px"] is not None and o >= pos["target_px"]:
                     exit_px, reason = o, "target_gap"
                 elif l <= pos["stop_px"]:
-                    exit_px, reason = pos["stop_px"], ("be_stop" if pos.get("be_armed") else "stop")
+                    exit_px, reason = pos["stop_px"], "stop"
                 elif pos["target_px"] is not None and h >= pos["target_px"]:
                     exit_px, reason = pos["target_px"], "target"
 
@@ -512,12 +497,6 @@ def run_experiment(
                     }
                 )
                 continue
-
-            # EOD breakeven arming for ML (applies from NEXT session onward -> zero look-ahead)
-            if slv == SLEEVE_ML and cfg["ml_be_trigger"] is not None and not pos["be_armed"]:
-                if c >= pos["entry_px"] * (1.0 + float(cfg["ml_be_trigger"])):
-                    pos["stop_px"] = max(pos["stop_px"], pos["entry_px"] * (1.0 + float(cfg["ml_be_lock"])))
-                    pos["be_armed"] = True
 
             if slv == SLEEVE_MOM:
                 est_sn = pos["qty"] * c
@@ -594,37 +573,19 @@ def run_experiment(
                     if 0 < tq < pos["qty"]:
                         pos["pending_trim_qty"] = tq
 
-        eq_rows.append({"date": dt, "nav": nav, "nav_ml": nav_ml, "breadth": breadth})
+        eq_rows.append({"date": dt, "nav": nav, "nav_ml": nav_ml})
 
-        # 4A. Queue ML BUYs with Q1-defense levers
+        # 4A. Queue ML BUYs (with optional DD brake)
         ml_open = [p for p in open_positions if p["sleeve"] == SLEEVE_ML]
         ml_free = int(cfg["ml_max_positions"]) - len(ml_open)
-        allow_ml = True
-        if cfg["breadth_pause_thresh"] is not None and breadth < float(cfg["breadth_pause_thresh"]):
-            allow_ml = False
-
-        if allow_ml and ml_free > 0 and dt in sig_by_date:
-            p_thr = float(cfg["prob_threshold"])
-            mae_lim = float(cfg["ml_global_mae"]) if cfg["ml_global_mae"] is not None else float(cfg["max_mae_limit"])
-            slot_mult = 1.0
-
-            if cfg["adaptive_mae_nifty"] is not None and not is_bull:
-                mae_lim = max(mae_lim, float(cfg["adaptive_mae_nifty"]))
-            if cfg["adaptive_mae_breadth"] is not None:
-                b_th, b_mae = cfg["adaptive_mae_breadth"]
-                if breadth < float(b_th):
-                    mae_lim = max(mae_lim, float(b_mae))
-            if cfg["breadth_half_thresh"] is not None and breadth < float(cfg["breadth_half_thresh"]):
-                slot_mult *= 0.50
+        if ml_free > 0 and dt in sig_by_date:
+            mae_lim = float(cfg["max_mae_limit"])
             if cfg["dd_brake_thresh"] is not None and cur_dd <= float(cfg["dd_brake_thresh"]):
-                if cfg["dd_brake_mode"] == "half":
-                    slot_mult *= 0.50
-                elif cfg["dd_brake_mode"] == "mae085":
-                    mae_lim = max(mae_lim, -0.085)
+                mae_lim = max(mae_lim, float(cfg["dd_brake_mae"]))
 
             ds = sig_by_date[dt]
             elig = ds[
-                (ds["p_hit"] >= p_thr)
+                (ds["p_hit"] >= float(cfg["prob_threshold"]))
                 & (ds["ev_score"] > 0.0)
                 & (ds["pred_mae"] >= mae_lim)
                 & (ds["med_to_20_cr"].fillna(0.0) >= float(cfg["min_turnover_cr_ml"]))
@@ -633,7 +594,7 @@ def run_experiment(
             sec_ml: dict[str, int] = {}
             for p in ml_open:
                 sec_ml[p["sector"]] = sec_ml.get(p["sector"], 0) + 1
-            base_slot = (nav_ml / int(cfg["ml_max_positions"])) * slot_mult
+            base_slot = nav_ml / int(cfg["ml_max_positions"])
             avail = cash[SLEEVE_ML]
             for row in elig.itertuples(index=False):
                 if ml_free <= 0 or avail < base_slot * 0.25:
@@ -649,7 +610,7 @@ def run_experiment(
                 avail -= alloc
                 ml_free -= 1
 
-        # 4B. Queue Mom BUYs
+        # 4B. Queue Mom BUYs (with optional internal breadth gate)
         mom_stay = [p for p in mom_open if not p["exit_next_open"]]
         mom_exit = [p for p in mom_open if p["exit_next_open"]]
         mom_free = int(cfg["mom_max_positions"]) - len(mom_stay)
@@ -687,7 +648,7 @@ def run_experiment(
 
         prev_dt = dt
 
-    # Metrics
+    # Compute metrics
     eq = pd.DataFrame(eq_rows).set_index("date")
     years = max((eq.index[-1] - eq.index[0]).days / 365.25, 0.01)
     final_nav = float(eq["nav"].iloc[-1])
@@ -700,8 +661,11 @@ def run_experiment(
     cagr_21_23, _ = subperiod_stats(eq["nav"], "2021-01-01", "2023-12-31")
     cagr_24_26, dd_24_26 = subperiod_stats(eq["nav"], "2024-01-01", None)
 
-    q_nav = eq["nav"].groupby(eq.index.to_period("Q")).last().pct_change().dropna()
-    neg_q_nav = int((q_nav < 0).sum())
+    yr_rets: dict[int, float] = {}
+    for yr, grp in eq["nav"].groupby(eq.index.year):
+        if len(grp) >= 15 and float(grp.iloc[0]) > 0:
+            yr_rets[int(yr)] = ((float(grp.iloc[-1]) / float(grp.iloc[0])) - 1.0) * 100.0
+    worst_yr = min(yr_rets.values()) if yr_rets else np.nan
 
     tr_df = pd.DataFrame(closed_trades)
     if not tr_df.empty:
@@ -710,10 +674,6 @@ def run_experiment(
         neg_q_real = int((q_real < 0).sum())
         q1_2026 = float(q_real.get(pd.Period("2026Q1", freq="Q"), 0.0) / 1e5)
 
-        q1_tr = tr_df[tr_df["exit_dt"].dt.to_period("Q") == pd.Period("2026Q1", freq="Q")]
-        q1_ml = float(q1_tr.loc[q1_tr["sleeve"] == SLEEVE_ML, "net_pnl"].sum() / 1e5)
-        q1_mom = float(q1_tr.loc[q1_tr["sleeve"] == SLEEVE_MOM, "net_pnl"].sum() / 1e5)
-
         ml_tr = tr_df[(tr_df["sleeve"] == SLEEVE_ML) & (~tr_df["exit_reason"].str.startswith("rebal_"))]
         ml_n = int(len(ml_tr))
         ml_win = float((ml_tr["net_pnl"] > 0).mean() * 100.0) if ml_n > 0 else 0.0
@@ -721,7 +681,7 @@ def run_experiment(
         gl = abs(float(ml_tr.loc[ml_tr["net_pnl"] < 0, "net_pnl"].sum()))
         ml_pf = (gp / gl) if gl > 0 else 0.0
     else:
-        neg_q_real, q1_2026, q1_ml, q1_mom, ml_n, ml_win, ml_pf = 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0
+        neg_q_real, q1_2026, ml_n, ml_win, ml_pf = 0, 0.0, 0, 0.0, 0.0
 
     row = {
         "group": group,
@@ -734,23 +694,19 @@ def run_experiment(
         "cagr_21_23": cagr_21_23,
         "cagr_24_26": cagr_24_26,
         "dd_24_26": dd_24_26,
-        "neg_q_real": neg_q_real,
-        "neg_q_nav": neg_q_nav,
+        "worst_yr": round(worst_yr, 1) if np.isfinite(worst_yr) else None,
+        "neg_q": neg_q_real,
         "q1_26_L": round(q1_2026, 2),
-        "q1_ml_L": round(q1_ml, 2),
-        "q1_mom_L": round(q1_mom, 2),
         "ml_n": ml_n,
         "ml_win": round(ml_win, 1),
         "ml_pf": round(ml_pf, 2),
     }
-    if return_trades:
-        return row, tr_df, eq
-    return row
+    return row, yr_rets
 
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 5R-3: V5 Q1-2026 Forensic & Drawdown-Protection Ablation.")
+    parser = argparse.ArgumentParser(description="Step 5R-4: V5 Final Confirmation & Plateau Lock-In.")
     parser.add_argument("--cash-yield", type=float, default=0.0, help="Idle cash yield p.a. (default 0.0)")
     args = parser.parse_args()
 
@@ -767,33 +723,34 @@ def main() -> None:
     sig_by_date = {dt: grp.sort_values("ev_score", ascending=False) for dt, grp in signals_df.groupby("date")}
 
     rows = []
-    for idx, (grp, lbl, ov) in enumerate(EXPERIMENTS):
-        if idx == 0:
-            r, base_tr, base_eq = run_experiment(
-                grp, lbl, ov, all_dates, nifty_above_50, breadth_map, sig_by_date, ohlc_map, mom_by_date, args.cash_yield, return_trades=True
-            )
-            rows.append(r)
-            q1_eq = base_eq.loc[(base_eq.index >= "2026-01-01") & (base_eq.index <= "2026-03-31")]
-            if not q1_eq.empty and not base_tr.empty:
-                q1_tr = base_tr[pd.to_datetime(base_tr["exit_date"]).dt.to_period("Q") == pd.Period("2026Q1", freq="Q")]
-                print("\n=== Q1 2026 FORENSIC BREAKDOWN (BASE_30d_T25_S08) ===")
-                print(f"Avg Universe Breadth (>50DMA): {q1_eq['breadth'].mean()*100:.1f}% | Min: {q1_eq['breadth'].min()*100:.1f}%")
-                if not q1_tr.empty:
-                    by_slv_rsn = q1_tr.groupby(["sleeve", "exit_reason"]).agg(
-                        n=("net_pnl", "count"),
-                        pnl_L=("net_pnl", lambda x: round(x.sum() / 1e5, 2)),
-                    ).reset_index()
-                    print(by_slv_rsn.to_string(index=False))
-        else:
-            r = run_experiment(
-                grp, lbl, ov, all_dates, nifty_above_50, breadth_map, sig_by_date, ohlc_map, mom_by_date, args.cash_yield
-            )
-            rows.append(r)
+    yr_maps: dict[str, dict[int, float]] = {}
+    for grp, lbl, ov in EXPERIMENTS:
+        r, ym = run_experiment(grp, lbl, ov, all_dates, nifty_above_50, breadth_map, sig_by_date, ohlc_map, mom_by_date, args.cash_yield)
+        rows.append(r)
+        yr_maps[lbl] = ym
 
     out_df = pd.DataFrame(rows)
+    v4_row = out_df.loc[out_df["variant"] == "V4_BASE_22d_T20_S08"].iloc[0]
+    v4_yrs = yr_maps["V4_BASE_22d_T20_S08"]
+
+    yrs_beat = []
+    pass_flags = []
+    for r in out_df.itertuples(index=False):
+        ym = yr_maps[r.variant]
+        common = [y for y in ym if y in v4_yrs]
+        beat = sum(1 for y in common if ym[y] > v4_yrs[y])
+        yrs_beat.append(f"{beat}/{len(common)}")
+        b1 = (r.cagr_21_23 > v4_row["cagr_21_23"]) if (pd.notna(r.cagr_21_23) and pd.notna(v4_row["cagr_21_23"])) else True
+        b2 = (r.cagr_24_26 > v4_row["cagr_24_26"]) if (pd.notna(r.cagr_24_26) and pd.notna(v4_row["cagr_24_26"])) else True
+        dd_ok = r.max_dd >= v4_row["max_dd"]
+        pass_flags.append("PASS" if (b1 and b2 and dd_ok) else "-")
+
+    out_df["yrs_vs_v4"] = yrs_beat
+    out_df["beats_v4"] = pass_flags
+
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     out_df.to_csv(OUT_CSV, index=False)
-    print(f"\n=== Step 5R-3 V5 Q1-Fix Ablation ({time.time() - t0:.1f}s) ===")
+    print(f"\n=== Step 5R-4 V5 Final Confirmation ({time.time() - t0:.1f}s) ===")
     print(out_df.to_string(index=False))
     print(f"\nSaved to {OUT_CSV}")
 
