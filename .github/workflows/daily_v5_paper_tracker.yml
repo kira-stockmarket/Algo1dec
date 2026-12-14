@@ -1,0 +1,70 @@
+name: Daily V5 - Signals, Paper Tracker & Dashboard
+
+on:
+  schedule:
+    # Runs Mon-Fri at 11:30 UTC (5:00 PM IST), after daily raw/feature store updates
+    - cron: "30 11 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      reset:
+        description: "Reset V5 paper state and replay from start_date"
+        required: true
+        type: choice
+        default: "false"
+        options:
+          - "false"
+          - "true"
+      start_date:
+        description: "Inception date when initializing/resetting (YYYY-MM-DD)"
+        required: true
+        default: "2025-04-27"
+      initial_capital:
+        description: "Starting capital in INR (when resetting)"
+        required: true
+        default: "500000"
+
+jobs:
+  daily-v5:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow scikit-learn lightgbm xgboost catboost joblib
+
+      - name: 1. Update Isolated V5 Daily Signals
+        run: python scripts/step3b_v5_daily_signals.py
+
+      - name: 2. Run Isolated V5 Paper-Trading Tracker
+        run: |
+          EXTRA=""
+          if [ "${{ github.event.inputs.reset }}" = "true" ]; then
+            EXTRA="--reset --start-date ${{ github.event.inputs.start_date }} --initial-capital ${{ github.event.inputs.initial_capital }}"
+          elif [ -n "${{ github.event.inputs.start_date }}" ]; then
+            EXTRA="--start-date ${{ github.event.inputs.start_date }} --initial-capital ${{ github.event.inputs.initial_capital }}"
+          fi
+          python scripts/step4b_v5_tracker.py $EXTRA
+
+      - name: 3. Build V5 Console Dashboard (docs/v5.html)
+        run: python scripts/step5_v5_dashboard.py
+
+      - name: Publish V5 Daily Summary
+        run: cat artifacts/v5/v5_daily_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit ONLY Isolated V5 State & Dashboard (Live & V4 Untouched)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f data/signals_v5/ data/portfolio_v5/ artifacts/v5/ docs/v5.html
+          git diff --cached --quiet || git commit -m "Daily V5 update: signals, paper tracker & docs/v5.html"
+          git push
