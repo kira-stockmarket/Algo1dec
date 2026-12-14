@@ -1,4 +1,4 @@
-name: Daily V5 - Signals, Paper Tracker & Dashboard
+name: Daily V5 - Signals, Paper Tracker & Broker Terminal
 
 on:
   schedule:
@@ -55,16 +55,16 @@ jobs:
           fi
           python scripts/step4b_v5_tracker.py $EXTRA
 
-      - name: 3. Build V5 Console Dashboard (docs/v5.html)
+      - name: 3. Build V5 Broker Terminal (docs/v5/index.html)
         run: python scripts/step5_v5_dashboard.py
 
       - name: Publish V5 Daily Summary
         run: cat artifacts/v5/v5_daily_summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Commit ONLY Isolated V5 State & Dashboard (Live & V4 Untouched)
+      - name: Commit ONLY Isolated V5 State & Terminal (Live V4 Untouched)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f data/signals_v5/ data/portfolio_v5/ artifacts/v5/ docs/v5.html
-          git diff --cached --quiet || git commit -m "Daily V5 update: signals, paper tracker & docs/v5.html"
+          git add -f data/signals_v5/ data/portfolio_v5/ artifacts/v5/ docs/v5/index.html
+          git diff --cached --quiet || git commit -m "Daily V5 update: signals, paper tracker & docs/v5/index.html"
           git push
