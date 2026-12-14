@@ -300,7 +300,7 @@ def main() -> None:
         "sma50_exit_days": 2, "sma50_exit_buffer_pct": 0.02,
         "mom_score_fade_ratio": 0.45, "mom_min_hold_days": 5,
         "mom_cushion_pct": 0.20, "mom_stage2_pct": 0.50,
-        "mom_pos_cap": 0.20, "mom_pos_cap_deadband": 1.02,
+        "mom_pos_cap": 0.20, "mom_pos_cap_deadband": 1.05,
         "slippage_one_way": 0.0015, "dp_charge": 15.93, "liquid_pa": 0.062,
     }
 
