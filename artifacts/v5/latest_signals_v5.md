@@ -1,4 +1,4 @@
-# V5 Daily Signals (30d / +25% / -8%) — 2026-12-14
+# V5 Daily Signals (30d / +25% / -8%) — 2026-12-15
 - **Entry Rule:** Next session Open (`t+1`) | **Target:** `+25%` | **Stop:** `-8%` | **Max Hold:** 30 sessions
 - **V5 Gate:** `p_hit >= 0.20`, `EV > 0`, `pred_mae >= -9.5%` (`-8.5%` if DD ≤ -7%), `20d Med TO >= ₹5.0 Cr`
 - **Qualified BUY Signals Today:** **0**
@@ -9,22 +9,22 @@ _No stocks cleared the V5 probability & risk gate today._
 ## Near-Miss Watchlist (Within 5% of Gate)
 | Rank | Symbol | Sector | Ref Close (₹) | `p_hit` | Pred MAE | Net EV |
 |---:|---|---|---:|---:|---:|---:|
-| 1 | STLTECH | Telecommunication | 555.70 | 22.2% | -13.2% | 4.13% |
-| 2 | HFCL | Telecommunication | 178.48 | 21.0% | -12.2% | 3.81% |
-| 3 | HEGAM | Capital Goods | 356.10 | 20.8% | -13.3% | 3.78% |
-| 4 | HEGRAPHITE | Capital Goods | 590.95 | 20.1% | -12.0% | 3.60% |
-| 5 | MTARTECH | Capital Goods | 7003.00 | 19.2% | -11.5% | 3.36% |
+| 1 | STLTECH | Telecommunication | 533.90 | 23.2% | -13.3% | 4.40% |
+| 2 | HEGAM | Capital Goods | 330.55 | 20.8% | -13.4% | 3.76% |
+| 3 | HEGRAPHITE | Capital Goods | 599.85 | 20.1% | -11.7% | 3.60% |
+| 4 | HFCL | Telecommunication | 180.55 | 19.4% | -12.1% | 3.41% |
+| 5 | VISL | Metals & Mining | 23.08 | 19.4% | -11.5% | 3.40% |
 
 ## Top 10 Ranked Universe Overview
 | Rank | Symbol | Action | Ref Close (₹) | `p_hit` | Pred MAE | Net EV | 20d Med TO (₹ Cr) |
 |---:|---|---|---:|---:|---:|---:|---:|
-| 1 | STLTECH | WATCH | 555.70 | 22.2% | -13.2% | 4.13% | 141.3 |
-| 2 | HFCL | WATCH | 178.48 | 21.0% | -12.2% | 3.81% | 189.6 |
-| 3 | HEGAM | WATCH | 356.10 | 20.8% | -13.3% | 3.78% | 82.4 |
-| 4 | HEGRAPHITE | WATCH | 590.95 | 20.1% | -12.0% | 3.60% | 37.0 |
-| 5 | MTARTECH | WATCH | 7003.00 | 19.2% | -11.5% | 3.36% | 157.6 |
-| 6 | VISL | WATCH | 24.02 | 18.8% | -11.7% | 3.24% | 19.8 |
-| 7 | PFOCUS | WATCH | 244.29 | 17.5% | -11.3% | 2.90% | 97.9 |
-| 8 | GALLANTT | WATCH | 553.65 | 17.4% | -10.4% | 2.89% | 7.4 |
-| 9 | THANGAMAYL | WATCH | 3578.40 | 17.4% | -10.6% | 2.89% | 28.2 |
-| 10 | INOXWIND | WATCH | 49.08 | 17.0% | -11.8% | 2.76% | 68.5 |
+| 1 | STLTECH | WATCH | 533.90 | 23.2% | -13.3% | 4.40% | 152.3 |
+| 2 | HEGAM | WATCH | 330.55 | 20.8% | -13.4% | 3.76% | 91.0 |
+| 3 | HEGRAPHITE | WATCH | 599.85 | 20.1% | -11.7% | 3.60% | 34.1 |
+| 4 | HFCL | WATCH | 180.55 | 19.4% | -12.1% | 3.41% | 189.6 |
+| 5 | VISL | WATCH | 23.08 | 19.4% | -11.5% | 3.40% | 22.1 |
+| 6 | MTARTECH | WATCH | 6958.00 | 19.4% | -11.3% | 3.40% | 166.2 |
+| 7 | INOXWIND | WATCH | 49.82 | 18.8% | -12.0% | 3.25% | 68.5 |
+| 8 | THANGAMAYL | WATCH | 3499.00 | 18.5% | -10.8% | 3.16% | 25.3 |
+| 9 | PFOCUS | WATCH | 241.16 | 17.2% | -11.2% | 2.84% | 92.1 |
+| 10 | GALLANTT | WATCH | 545.35 | 16.9% | -10.4% | 2.76% | 7.1 |
