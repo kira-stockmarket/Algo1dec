@@ -1,43 +1,34 @@
 {
-  "generated_at": "2026-12-16 10:39 IST",
-  "as_of_date": "2026-12-15",
+  "generated_at": "2026-12-17 01:54 IST",
+  "as_of_date": "2026-12-16",
   "dd_brake_active": false,
   "active_mae_limit": -0.095,
   "latest_snapshot": {
-    "date": "2026-12-15",
-    "nav": 104145.09,
+    "date": "2026-12-16",
+    "nav": 104115.08,
     "nav_ml": 50000.0,
-    "nav_mom": 54145.09,
-    "eq_invested": 52116.15,
+    "nav_mom": 54115.08,
+    "eq_invested": 46561.35,
     "liq_invested": 0.0,
-    "broker_cash": 52028.94,
-    "eq_util_pct": 50.0,
-    "tot_util_pct": 50.0,
-    "dd_pct": -0.91,
+    "broker_cash": 57553.73,
+    "eq_util_pct": 44.7,
+    "tot_util_pct": 44.7,
+    "dd_pct": -0.94,
     "dd_brake": 0,
-    "nifty_close": 25931.8,
+    "nifty_close": 25780.4,
     "nifty_bull": 1,
-    "breadth_pct": 58.6
+    "breadth_pct": 56.1
   },
-  "pending_sells": [
-    {
-      "sleeve": "Mom V4",
-      "symbol": "SHYAMMETL",
-      "action": "SELL_ALL_OPEN",
-      "qty": 4,
-      "ref_close": 1290.1,
-      "reason": "score_fade_45"
-    }
-  ],
+  "pending_sells": [],
   "pending_buys": [
     {
       "sleeve": "Mom V4",
-      "symbol": "SAILIFE",
-      "sector": "Healthcare",
-      "ref_close": 2048.0,
-      "est_qty": 2,
-      "alloc_cash": 5414.51,
-      "mom_score": 1.191
+      "symbol": "CYIENT",
+      "sector": "Information Technology",
+      "ref_close": 1423.2,
+      "est_qty": 3,
+      "alloc_cash": 5411.51,
+      "mom_score": 1.088
     }
   ]
 }
