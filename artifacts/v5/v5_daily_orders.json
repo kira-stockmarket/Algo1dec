@@ -1,34 +1,24 @@
 {
-  "generated_at": "2026-12-17 22:48 IST",
-  "as_of_date": "2026-12-16",
+  "generated_at": "2026-12-18 00:02 IST",
+  "as_of_date": "2026-12-17",
   "dd_brake_active": false,
   "active_mae_limit": -0.095,
   "latest_snapshot": {
-    "date": "2026-12-16",
-    "nav": 104115.08,
+    "date": "2026-12-17",
+    "nav": 100953.98,
     "nav_ml": 50000.0,
-    "nav_mom": 54115.08,
-    "eq_invested": 46561.35,
+    "nav_mom": 50953.98,
+    "eq_invested": 44133.29,
     "liq_invested": 0.0,
-    "broker_cash": 57553.73,
-    "eq_util_pct": 44.7,
-    "tot_util_pct": 44.7,
-    "dd_pct": -0.94,
+    "broker_cash": 56820.69,
+    "eq_util_pct": 43.7,
+    "tot_util_pct": 43.7,
+    "dd_pct": 0.0,
     "dd_brake": 0,
-    "nifty_close": 25780.4,
+    "nifty_close": 25660.25,
     "nifty_bull": 1,
-    "breadth_pct": 56.1
+    "breadth_pct": 55.5
   },
   "pending_sells": [],
-  "pending_buys": [
-    {
-      "sleeve": "Mom V4",
-      "symbol": "CYIENT",
-      "sector": "Information Technology",
-      "ref_close": 1423.2,
-      "est_qty": 3,
-      "alloc_cash": 5411.51,
-      "mom_score": 1.088
-    }
-  ]
+  "pending_buys": []
 }
