@@ -1,23 +1,23 @@
 {
-  "generated_at": "2026-12-18 00:02 IST",
-  "as_of_date": "2026-12-17",
+  "generated_at": "2026-12-18 22:23 IST",
+  "as_of_date": "2026-12-18",
   "dd_brake_active": false,
   "active_mae_limit": -0.095,
   "latest_snapshot": {
-    "date": "2026-12-17",
-    "nav": 100953.98,
+    "date": "2026-12-18",
+    "nav": 100941.74,
     "nav_ml": 50000.0,
-    "nav_mom": 50953.98,
-    "eq_invested": 44133.29,
+    "nav_mom": 50941.74,
+    "eq_invested": 44121.05,
     "liq_invested": 0.0,
     "broker_cash": 56820.69,
     "eq_util_pct": 43.7,
     "tot_util_pct": 43.7,
-    "dd_pct": 0.0,
+    "dd_pct": -0.01,
     "dd_brake": 0,
-    "nifty_close": 25660.25,
+    "nifty_close": 25723.7,
     "nifty_bull": 1,
-    "breadth_pct": 55.5
+    "breadth_pct": 54.5
   },
   "pending_sells": [],
   "pending_buys": []
