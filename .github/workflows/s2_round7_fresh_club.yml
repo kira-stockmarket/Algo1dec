@@ -1,0 +1,69 @@
+name: S2 Research Round 7 (Fresh) - V5 + S2 Empty-Slot Overflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: true
+        default: "2021-01-01"
+      initial_capital:
+        description: "Initial capital in INR"
+        required: true
+        default: "500000"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: s2-round7-fresh
+  cancel-in-progress: false
+
+jobs:
+  s2-round7-fresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow tabulate
+
+      - name: Run S2 Round 7 Fresh V5 + S2 Simulation
+        run: |
+          python scripts/s2_round7_fresh_club.py \
+            --start-date "${{ github.event.inputs.start_date }}" \
+            --initial-capital "${{ github.event.inputs.initial_capital }}"
+
+      - name: Publish Results to GitHub Job Summary
+        run: |
+          python - << 'EOF'
+          import os
+          import pandas as pd
+
+          df = pd.read_csv("artifacts/s2/s2_round7_fresh_summary.csv")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("### S2 Round 7 (100% Fresh Trades) — V5 + S2 Empty M22-Slot Overflow\n\n")
+              f.write(df.to_markdown(index=False))
+              f.write("\n")
+          EOF
+
+      - name: Commit Isolated Round 7 Fresh Artifacts
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f artifacts/s2/s2_round7_fresh_summary.csv artifacts/s2/s2_round7_fresh_best_trades.csv artifacts/s2/s2_round7_fresh_best_equity.csv
+          if ! git diff --cached --quiet; then
+            git commit -m "Add S2 Round 7 fresh V5+S2 empty-slot overflow results"
+            git pull --rebase --autostash -X theirs origin main
+            git push origin main
+          fi
