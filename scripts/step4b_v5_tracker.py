@@ -6,7 +6,7 @@ Locked Spec:
     pred_mae >= -0.095 (auto-tightens to -0.085 when portfolio DD <= -7%).
   - Sleeve B (Mom V4, 50%): 10 slots, max 2/sector, TO >= ₹10 Cr, -8% stop,
     Nifty > 50 DMA AND Nifty-500 breadth >= 35%, 2-stage cushion (20D25 / 50D50),
-    ScoreFade 45%, 20% single-stock cap.
+    ScoreFade 45%, 20% single-stock cap, max |1d return| in 90d < 15%.
   - Sleeve C (Treasury — T1_LiquidOnly): Excess cash > 1-slot buffer swept into
     LIQUIDCASE (~6.2% p.a., 0% STT) with dynamic deadband max(₹50k, 3% sleeve NAV).
   - Drift Guardrail: 65% -> 60% rebalance (Cash -> LIQUIDCASE -> Pro-rata Equity).
@@ -102,9 +102,11 @@ def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_neede
         high252 = h.rolling(252, min_periods=200).max()
         sessions = np.arange(1, len(df) + 1)
 
+        ret_1d = c.pct_change()
         ret_3m, ret_6m = c.pct_change(63), c.pct_change(126)
-        vol_6m = c.pct_change().rolling(126, min_periods=100).std() * np.sqrt(252.0)
+        vol_6m = ret_1d.rolling(126, min_periods=100).std() * np.sqrt(252.0)
         df["mom_score"] = (0.5 * ret_6m + 0.5 * ret_3m) / (vol_6m + 0.05)
+        df["max_jump_90"] = ret_1d.abs().rolling(90, min_periods=20).max()
         df["med_to_20_cr"] = ((c * df["volume"].astype(float)).rolling(20, min_periods=10).median() / 1e7) if has_vol else np.nan
         df["is_leader"] = (
             (sessions >= 250) & (c > df["sma50"]) & (c > df["sma200"]) & (c >= 0.80 * high252) & (ret_6m > 0.0)
@@ -134,7 +136,7 @@ def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_neede
 
         lead = sub.loc[
             sub["date"].isin(dates_needed) & sub["is_leader"] & np.isfinite(sub["mom_score"]),
-            ["date", "close", "sma50", "mom_score", "med_to_20_cr"],
+            ["date", "close", "sma50", "mom_score", "max_jump_90", "med_to_20_cr"],
         ].copy()
         if not lead.empty:
             lead["symbol"] = sym
@@ -296,6 +298,7 @@ def main() -> None:
         "stop_pct_ml": float(v5_cfg.get("stop_pct", 0.08)),
         "mom_max_positions": 10, "mom_max_per_sector": 2,
         "mom_breadth_min": float(v5_cfg.get("mom_breadth_min", 0.35)),
+        "mom_max_jump_90": 0.15,
         "stop_pct_mom": 0.08, "min_turnover_cr_mom": 10.0,
         "sma50_exit_days": 2, "sma50_exit_buffer_pct": 0.02,
         "mom_score_fade_ratio": 0.45, "mom_min_hold_days": 5,
@@ -507,9 +510,14 @@ def main() -> None:
         mom_open = [p for p in state["open_positions"] if p["sleeve"] == SLEEVE_MOM]
         held_mom = {p["symbol"] for p in mom_open}
         top_repl = 0.0
+        elig_mom_df = None
         if dt in mom_by_date:
             dm = mom_by_date[dt]
-            for r in dm[dm["med_to_20_cr"].fillna(cfg["min_turnover_cr_mom"]) >= cfg["min_turnover_cr_mom"]].itertuples(index=False):
+            elig_mom_df = dm[
+                (dm["med_to_20_cr"].fillna(cfg["min_turnover_cr_mom"]) >= cfg["min_turnover_cr_mom"])
+                & (dm["max_jump_90"].fillna(0.0) < cfg["mom_max_jump_90"])
+            ]
+            for r in elig_mom_df.itertuples(index=False):
                 if r.symbol not in held_mom:
                     top_repl = float(r.mom_score)
                     break
@@ -578,9 +586,8 @@ def main() -> None:
         mom_stay = [p for p in mom_open if not p["exit_next_open"]]
         mom_exit = [p for p in mom_open if p["exit_next_open"]]
         mom_free = cfg["mom_max_positions"] - len(mom_stay)
-        if mom_free > 0 and is_bull and breadth >= cfg["mom_breadth_min"] and dt in mom_by_date:
-            dm = mom_by_date[dt]
-            elig = dm[dm["med_to_20_cr"].fillna(cfg["min_turnover_cr_mom"]) >= cfg["min_turnover_cr_mom"]]
+        if mom_free > 0 and is_bull and breadth >= cfg["mom_breadth_min"] and elig_mom_df is not None:
+            elig = elig_mom_df
             blocked = {p["symbol"] for p in mom_open}
             sec_m: dict[str, int] = {}
             for p in mom_stay:
@@ -593,6 +600,8 @@ def main() -> None:
                 if mom_free <= 0 or avail < base_slot * 0.25:
                     break
                 if r.symbol in blocked or sec_m.get(r.sector, 0) >= cfg["mom_max_per_sector"]:
+                    continue
+                if float(r.mom_score) <= 0.0:
                     continue
                 alloc = min(base_slot, avail)
                 est_qty = int(alloc // (float(r.close) * (1.0 + 0.0012 + slip)))
