@@ -6,7 +6,8 @@ Locked Spec:
     pred_mae >= -0.095 (auto-tightens to -0.085 when portfolio DD <= -7%).
   - Sleeve B (Mom V4, 50%): 10 slots, max 2/sector, TO >= ₹10 Cr, -8% stop,
     Nifty > 50 DMA AND Nifty-500 breadth >= 35%, 2-stage cushion (20D25 / 50D50),
-    ScoreFade 45%, 20% single-stock cap, max |1d return| in 90d < 15%.
+    ScoreFade 45%, 20% single-stock cap, max |1d return| in 90d < 15%,
+    5-session re-entry cooldown after any full Mom V4 exit.
   - Sleeve C (Treasury — T1_LiquidOnly): Excess cash > 1-slot buffer swept into
     LIQUIDCASE (~6.2% p.a., 0% STT) with dynamic deadband max(₹50k, 3% sleeve NAV).
   - Drift Guardrail: 65% -> 60% rebalance (Cash -> LIQUIDCASE -> Pro-rata Equity).
@@ -169,6 +170,7 @@ def default_state(initial_capital: float, start_date: str) -> dict:
         "liq_units": {SLEEVE_ML: 0.0, SLEEVE_MOM: 0.0},
         "open_positions": [],
         "pending_buys": [],
+        "mom_cooldown": {},
     }
 
 
@@ -299,6 +301,7 @@ def main() -> None:
         "mom_max_positions": 10, "mom_max_per_sector": 2,
         "mom_breadth_min": float(v5_cfg.get("mom_breadth_min", 0.35)),
         "mom_max_jump_90": 0.15,
+        "mom_cooldown_sessions": 5,
         "stop_pct_mom": 0.08, "min_turnover_cr_mom": 10.0,
         "sma50_exit_days": 2, "sma50_exit_buffer_pct": 0.02,
         "mom_score_fade_ratio": 0.45, "mom_min_hold_days": 5,
@@ -312,6 +315,7 @@ def main() -> None:
         eq_df_old, tr_df_old, tl_df_old = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     else:
         state = json.loads(STATE_PATH.read_text())
+        state.setdefault("mom_cooldown", {})
         eq_df_old = pd.read_csv(EQ_CURVE_PATH) if EQ_CURVE_PATH.exists() else pd.DataFrame()
         tr_df_old = pd.read_csv(TRADES_PATH) if TRADES_PATH.exists() else pd.DataFrame()
         tl_df_old = pd.read_csv(TREASURY_LOG_PATH) if TREASURY_LOG_PATH.exists() else pd.DataFrame()
@@ -341,6 +345,13 @@ def main() -> None:
         is_bull = dt in nifty_above_50
         breadth = breadth_map.get(dt, 0.50)
 
+        # Decrement active Mom V4 re-entry cooldowns at start of each new session
+        state["mom_cooldown"] = {
+            sym: int(rem) - 1
+            for sym, rem in state.get("mom_cooldown", {}).items()
+            if int(rem) - 1 > 0
+        }
+
         if state["last_processed_date"] is not None:
             state["liq_nav"] = float(state["liq_nav"]) * (1.0 + daily_liq_r)
 
@@ -357,6 +368,8 @@ def main() -> None:
                 continue
             open_px = bar["open"]
             if pos.get("exit_next_open"):
+                if slv == SLEEVE_MOM and cfg["mom_cooldown_sessions"] > 0:
+                    state["mom_cooldown"][pos["symbol"]] = cfg["mom_cooldown_sessions"]
                 pos["days_held"] += 1
                 sq = pos["qty"]
                 sn = sq * open_px
@@ -468,6 +481,8 @@ def main() -> None:
                 exit_px, reason = c, "time"
 
             if exit_px is not None:
+                if slv == SLEEVE_MOM and cfg["mom_cooldown_sessions"] > 0:
+                    state["mom_cooldown"][pos["symbol"]] = cfg["mom_cooldown_sessions"]
                 sn = pos["qty"] * exit_px
                 sc = calc_eq_sell_cost(sn, slip, dp_charge)
                 state["cash"][slv] += sn - sc
@@ -506,9 +521,11 @@ def main() -> None:
             still_open.append(pos)
         state["open_positions"] = still_open
 
+        mom_cooled = set(state["mom_cooldown"].keys())
+
         # 2B. ScoreFade 45%
         mom_open = [p for p in state["open_positions"] if p["sleeve"] == SLEEVE_MOM]
-        held_mom = {p["symbol"] for p in mom_open}
+        held_mom = {p["symbol"] for p in mom_open} | mom_cooled
         top_repl = 0.0
         elig_mom_df = None
         if dt in mom_by_date:
@@ -588,7 +605,7 @@ def main() -> None:
         mom_free = cfg["mom_max_positions"] - len(mom_stay)
         if mom_free > 0 and is_bull and breadth >= cfg["mom_breadth_min"] and elig_mom_df is not None:
             elig = elig_mom_df
-            blocked = {p["symbol"] for p in mom_open}
+            blocked = {p["symbol"] for p in mom_open} | mom_cooled
             sec_m: dict[str, int] = {}
             for p in mom_stay:
                 sec_m[p["sector"]] = sec_m.get(p["sector"], 0) + 1
