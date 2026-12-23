@@ -1,2 +1,5 @@
 sleeve,entry_date,exit_date,symbol,sector,qty,entry_px,exit_px,days_held,exit_reason,net_pnl,net_ret
 Mom V4,2026-12-04,2026-12-11,ABDL,Fast Moving Consumer Goods,5,895.1,823.49,6,stop,-396.48,-0.08835
+Mom V4,2026-12-04,2026-12-22,WELSPUNLIV,Textiles,17,291.9,268.55,13,stop,-437.84,-0.088
+Mom V4,2026-12-04,2026-12-23,PNB,Financial Services,34,145.95,141.28,14,score_fade_45,-200.28,-0.04025
+Mom V4,2026-12-04,2026-12-23,CUPID,Fast Moving Consumer Goods,11,428.75,394.45,14,stop,-416.95,-0.08817
