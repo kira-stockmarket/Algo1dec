@@ -1,6 +1,6 @@
-# V5 Paper-Trading Daily Run — 2026-12-21
-- **Updated:** 2026-12-22 23:37 IST | **New sessions:** 0 (13.5s)
-- **Total NAV:** `₹13,220,419.57` (ML 30d: `₹7,029,539.58` | Mom V4: `₹6,190,879.99`)
-- **Capital Split:** Equity `45.4%` (`₹5,999,028`) | `LIQUIDCASE` `48.0%` (`₹6,342,801`) | Broker Cash `₹878,591`
-- **Regime & Risk:** Nifty > 50DMA: `YES` | Breadth: `50.5%` | DD: `-1.26%` | Brake: `OFF (-9.5%)`
-- **Next-Session Orders:** **0 SELL/TRIM** | **0 BUY**
+# V5 Paper-Trading Daily Run — 2026-12-23
+- **Updated:** 2026-12-23 23:03 IST | **New sessions:** 15 (5.3s)
+- **Total NAV:** `₹99,858.11` (ML 30d: `₹50,008.76` | Mom V4: `₹49,849.35`)
+- **Capital Split:** Equity `37.2%` (`₹37,101`) | `LIQUIDCASE` `0.0%` (`₹0`) | Broker Cash `₹62,757`
+- **Regime & Risk:** Nifty > 50DMA: `YES` | Breadth: `46.5%` | DD: `-1.13%` | Brake: `OFF (-9.5%)`
+- **Next-Session Orders:** **0 SELL/TRIM** | **3 BUY**

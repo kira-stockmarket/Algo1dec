@@ -1,24 +1,52 @@
 {
-  "generated_at": "2026-12-22 23:37 IST",
-  "as_of_date": "2026-12-21",
+  "generated_at": "2026-12-23 23:03 IST",
+  "as_of_date": "2026-12-23",
   "dd_brake_active": false,
   "active_mae_limit": -0.095,
   "latest_snapshot": {
-    "date": "2026-12-21",
-    "nav": 13220419.57,
-    "nav_ml": 7029539.58,
-    "nav_mom": 6190879.99,
-    "eq_invested": 5999028.32,
-    "liq_invested": 6342800.66,
-    "broker_cash": 878590.6,
-    "eq_util_pct": 45.4,
-    "tot_util_pct": 93.4,
-    "dd_pct": -1.26,
+    "date": "2026-12-23",
+    "nav": 99858.11,
+    "nav_ml": 50008.76,
+    "nav_mom": 49849.35,
+    "eq_invested": 37100.9,
+    "liq_invested": 0.0,
+    "broker_cash": 62757.21,
+    "eq_util_pct": 37.2,
+    "tot_util_pct": 37.2,
+    "dd_pct": -1.13,
     "dd_brake": 0,
-    "nifty_close": 25562.55,
+    "nifty_close": 25526.0,
     "nifty_bull": 1,
-    "breadth_pct": 50.5
+    "breadth_pct": 46.5
   },
   "pending_sells": [],
-  "pending_buys": []
+  "pending_buys": [
+    {
+      "sleeve": "Mom V4",
+      "symbol": "CUPID",
+      "sector": "Fast Moving Consumer Goods",
+      "ref_close": 408.25,
+      "est_qty": 12,
+      "alloc_cash": 4984.93,
+      "mom_score": 1.618
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "CYIENT",
+      "sector": "Information Technology",
+      "ref_close": 1523.1,
+      "est_qty": 3,
+      "alloc_cash": 4984.93,
+      "mom_score": 1.373
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "LTTS",
+      "sector": "Information Technology",
+      "ref_close": 4694.1,
+      "est_qty": 1,
+      "alloc_cash": 4984.93,
+      "mom_score": 1.066
+    }
+  ]
 }
