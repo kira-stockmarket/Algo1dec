@@ -1,4 +1,4 @@
-# Nifty 100 Daily Signals (Final Step 3) — 2026-12-21
+# Nifty 100 Daily Signals (Final Step 3) — 2026-12-23
 - **Entry Rule:** Execute at next session Open (`t+1`) | **Target:** `+20%` | **Stop:** `-8%` | **Max Hold:** 22 sessions
 - **Frozen Gate:** `p_hit >= 0.22`, `EV > 0`, `pred_mae >= -9.5%`, `20d Med Turnover >= ₹5.0 Cr`
 - **Qualified BUY Signals Today:** **0**
@@ -9,21 +9,22 @@ _No stocks cleared the frozen probability & risk gate today — stay in cash / l
 ## Near-Miss Watchlist (Within 5% of Gate)
 | Rank | Symbol | Sector | Ref Close (₹) | `p_hit` | Pred MAE | Net EV |
 |---:|---|---|---:|---:|---:|---:|
-| 1 | STLTECH | Telecommunication | 530.95 | 19.7% | -11.8% | 2.34% |
-| 2 | HEGRAPHITE | Capital Goods | 591.70 | 19.2% | -10.1% | 2.23% |
-| 3 | HEGAM | Capital Goods | 348.35 | 17.9% | -12.3% | 1.95% |
-| 4 | HFCL | Telecommunication | 177.00 | 17.1% | -10.0% | 1.76% |
+| 1 | STLTECH | Telecommunication | 560.05 | 23.2% | -11.3% | 3.07% |
+| 2 | HEGAM | Capital Goods | 330.10 | 23.1% | -11.7% | 3.06% |
+| 3 | BOSCHLTD | Automobile and Auto Components | 3270.00 | 22.0% | -10.7% | 2.84% |
+| 4 | INOXWIND | Capital Goods | 50.86 | 20.2% | -10.5% | 2.44% |
+| 5 | OLAELEC | Automobile and Auto Components | 29.80 | 19.9% | -10.4% | 2.37% |
 
 ## Top 10 Ranked Universe Overview
 | Rank | Symbol | Action | Ref Close (₹) | `p_hit` | Pred MAE | Net EV | 20d Med TO (₹ Cr) |
 |---:|---|---|---:|---:|---:|---:|---:|
-| 1 | STLTECH | WATCH | 530.95 | 19.7% | -11.8% | 2.34% | 123.6 |
-| 2 | HEGRAPHITE | WATCH | 591.70 | 19.2% | -10.1% | 2.23% | 39.9 |
-| 3 | HEGAM | WATCH | 348.35 | 17.9% | -12.3% | 1.95% | 119.5 |
-| 4 | HFCL | WATCH | 177.00 | 17.1% | -10.0% | 1.76% | 207.5 |
-| 5 | VISL | WATCH | 21.88 | 16.6% | -9.8% | 1.66% | 18.1 |
-| 6 | BBOX | WATCH | 1111.20 | 15.9% | -10.7% | 1.51% | 137.2 |
-| 7 | PFOCUS | WATCH | 252.61 | 15.7% | -9.9% | 1.47% | 86.9 |
-| 8 | MTARTECH | WATCH | 7328.50 | 15.5% | -9.8% | 1.43% | 181.1 |
-| 9 | INOXWIND | WATCH | 48.56 | 15.1% | -9.7% | 1.34% | 65.6 |
-| 10 | AFCONS | WATCH | 195.77 | 15.0% | -10.7% | 1.31% | 26.3 |
+| 1 | STLTECH | WATCH | 560.05 | 23.2% | -11.3% | 3.07% | 120.8 |
+| 2 | HEGAM | WATCH | 330.10 | 23.1% | -11.7% | 3.06% | 119.5 |
+| 3 | BOSCHLTD | WATCH | 3270.00 | 22.0% | -10.7% | 2.84% | 319.9 |
+| 4 | INOXWIND | WATCH | 50.86 | 20.2% | -10.5% | 2.44% | 65.6 |
+| 5 | OLAELEC | WATCH | 29.80 | 19.9% | -10.4% | 2.37% | 263.1 |
+| 6 | AFCONS | WATCH | 188.57 | 19.8% | -10.0% | 2.35% | 26.3 |
+| 7 | THANGAMAYL | WATCH | 3392.10 | 19.6% | -10.1% | 2.31% | 20.9 |
+| 8 | VISL | WATCH | 21.18 | 19.5% | -10.1% | 2.30% | 19.3 |
+| 9 | HFCL | WATCH | 173.86 | 19.3% | -10.1% | 2.25% | 197.8 |
+| 10 | HEGRAPHITE | WATCH | 569.65 | 19.2% | -10.0% | 2.23% | 56.6 |
