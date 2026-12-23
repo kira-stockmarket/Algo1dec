@@ -1,0 +1,72 @@
+name: V5.1 Cooldown Ablation - Optimal Re-Entry Cooldown
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: true
+        default: "2021-01-01"
+      initial_capital:
+        description: "Initial capital in INR"
+        required: true
+        default: "500000"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: v5-1-cooldown-ablation
+  cancel-in-progress: false
+
+jobs:
+  v5-1-cooldown:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow tabulate
+
+      - name: Run V5.1 Cooldown Ablation
+        run: |
+          python scripts/v5_1_cooldown_ablation.py \
+            --start-date "${{ github.event.inputs.start_date }}" \
+            --initial-capital "${{ github.event.inputs.initial_capital }}"
+
+      - name: Publish Results to GitHub Job Summary
+        run: |
+          python - << 'EOF'
+          import os
+          import pandas as pd
+
+          df = pd.read_csv("artifacts/v5_1_cooldown/v5_1_cooldown_summary.csv")
+          yr = pd.read_csv("artifacts/v5_1_cooldown/v5_1_cooldown_best_yearly.csv")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("### V5.1 Cooldown Ablation — Optimal Re-Entry Cooldown\n\n")
+              f.write(df.to_markdown(index=False))
+              f.write("\n\n### Best-Calmar Variant — Yearly Breakdown\n\n")
+              f.write(yr.to_markdown(index=False))
+              f.write("\n")
+          EOF
+
+      - name: Commit Isolated Cooldown Artifacts
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f artifacts/v5_1_cooldown/
+          if ! git diff --cached --quiet; then
+            git commit -m "Add V5.1 cooldown ablation results"
+            git pull --rebase --autostash -X theirs origin main
+            git push origin main
+          fi
