@@ -164,15 +164,6 @@
   "pending_buys": [
     {
       "sleeve": "Mom V4",
-      "symbol": "CUPID",
-      "sector": "Fast Moving Consumer Goods",
-      "ref_close": 408.25,
-      "est_qty": 12,
-      "alloc_cash": 4984.93,
-      "mom_score": 1.618
-    },
-    {
-      "sleeve": "Mom V4",
       "symbol": "CYIENT",
       "sector": "Information Technology",
       "ref_close": 1523.1,
@@ -188,6 +179,20 @@
       "est_qty": 1,
       "alloc_cash": 4984.93,
       "mom_score": 1.066
+    },
+    {
+      "sleeve": "Mom V4",
+      "symbol": "KALYANKJIL",
+      "sector": "Consumer Durables",
+      "ref_close": 715.9,
+      "est_qty": 6,
+      "alloc_cash": 4984.93,
+      "mom_score": 0.96
     }
-  ]
+  ],
+  "mom_cooldown": {
+    "WELSPUNLIV": 4,
+    "PNB": 5,
+    "CUPID": 5
+  }
 }
