@@ -1,19 +1,19 @@
 {
-  "generated_at": "2026-12-24 00:00 IST",
+  "generated_at": "2026-12-24 00:29 IST",
   "as_of_date": "2026-12-23",
   "dd_brake_active": false,
   "active_mae_limit": -0.095,
   "latest_snapshot": {
     "date": "2026-12-23",
-    "nav": 99858.11,
-    "nav_ml": 50008.76,
-    "nav_mom": 49849.35,
-    "eq_invested": 37100.9,
-    "liq_invested": 0.0,
-    "broker_cash": 62757.21,
-    "eq_util_pct": 37.2,
-    "tot_util_pct": 37.2,
-    "dd_pct": -1.13,
+    "nav": 184163.68,
+    "nav_ml": 75661.39,
+    "nav_mom": 108502.29,
+    "eq_invested": 103791.2,
+    "liq_invested": 51609.78,
+    "broker_cash": 28762.7,
+    "eq_util_pct": 56.4,
+    "tot_util_pct": 84.4,
+    "dd_pct": -1.9,
     "dd_brake": 0,
     "nifty_close": 25526.0,
     "nifty_bull": 1,
@@ -26,27 +26,9 @@
       "symbol": "CYIENT",
       "sector": "Information Technology",
       "ref_close": 1523.1,
-      "est_qty": 3,
-      "alloc_cash": 4984.93,
+      "est_qty": 7,
+      "alloc_cash": 10850.23,
       "mom_score": 1.373
-    },
-    {
-      "sleeve": "Mom V4",
-      "symbol": "LTTS",
-      "sector": "Information Technology",
-      "ref_close": 4694.1,
-      "est_qty": 1,
-      "alloc_cash": 4984.93,
-      "mom_score": 1.066
-    },
-    {
-      "sleeve": "Mom V4",
-      "symbol": "KALYANKJIL",
-      "sector": "Consumer Durables",
-      "ref_close": 715.9,
-      "est_qty": 6,
-      "alloc_cash": 4984.93,
-      "mom_score": 0.96
     }
   ]
 }
