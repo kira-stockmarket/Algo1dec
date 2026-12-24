@@ -1,38 +1,7 @@
 {
-  "as_of_date": "2026-12-23",
+  "as_of_date": "2026-12-24",
   "strategy": "dual_sleeve_50_50_v4_2stg_cap20_shadow",
   "pending_sells_next_open": [],
   "pending_cap_trims_next_open": [],
-  "pending_buys_next_open": [
-    {
-      "sleeve": "Mom V4",
-      "symbol": "CUPID",
-      "sector": "Fast Moving Consumer Goods",
-      "signal_date": "2026-12-23",
-      "ref_close": 408.25,
-      "est_qty": 12,
-      "alloc_cash": 4988.47,
-      "score": 1.62
-    },
-    {
-      "sleeve": "Mom V4",
-      "symbol": "CYIENT",
-      "sector": "Information Technology",
-      "signal_date": "2026-12-23",
-      "ref_close": 1523.1,
-      "est_qty": 3,
-      "alloc_cash": 4988.47,
-      "score": 1.37
-    },
-    {
-      "sleeve": "Mom V4",
-      "symbol": "LTTS",
-      "sector": "Information Technology",
-      "signal_date": "2026-12-23",
-      "ref_close": 4694.1,
-      "est_qty": 1,
-      "alloc_cash": 4988.47,
-      "score": 1.07
-    }
-  ]
+  "pending_buys_next_open": []
 }
