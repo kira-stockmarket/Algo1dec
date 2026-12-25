@@ -1,0 +1,88 @@
+name: V5.1 Jensen + VIX All-in-One Mega-Ablation (Stage 1 + Auto Stage 2 + ML Audit)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: true
+        default: "2021-01-01"
+      initial_capital:
+        description: "Initial capital in INR"
+        required: true
+        default: "500000"
+      skip_vix:
+        description: "Skip online ^INDIAVIX download (true/false)"
+        required: true
+        default: "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: v5-1-jensen-all-variants
+  cancel-in-progress: false
+
+jobs:
+  v5-1-jensen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow tabulate yfinance
+
+      - name: Run All-in-One Mega-Ablation (Stage 1 + Stage 2 + ML 2026 Audit)
+        run: |
+          EXTRA_FLAG=""
+          if [ "${{ github.event.inputs.skip_vix }}" = "true" ]; then
+            EXTRA_FLAG="--skip-vix"
+          fi
+          python scripts/v5_1_jensen_all_variants.py \
+            --start-date "${{ github.event.inputs.start_date }}" \
+            --initial-capital "${{ github.event.inputs.initial_capital }}" \
+            $EXTRA_FLAG
+
+      - name: Publish Results to GitHub Job Summary
+        run: |
+          python - << 'EOF'
+          import os
+          from pathlib import Path
+          import pandas as pd
+
+          df = pd.read_csv("artifacts/v5_1_jensen/v5_1_jensen_summary.csv")
+          yr = pd.read_csv("artifacts/v5_1_jensen/v5_1_jensen_best_yearly.csv")
+          ml_p = Path("artifacts/v5_1_jensen/ml_2026_signal_audit.csv")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"### V5.1 All-in-One Final Mega-Ablation ({len(df)} Variants vs 00_BASE_V51_CD5)\n\n")
+              f.write(df.drop(columns=["neg_quarters"]).to_markdown(index=False))
+              f.write("\n\n### Best-Calmar Variant — Yearly Breakdown\n\n")
+              f.write(yr.to_markdown(index=False))
+              if ml_p.exists():
+                  ml = pd.read_csv(ml_p)
+                  f.write("\n\n### Bonus: 2026 ML 30d Signal Audit\n\n")
+                  f.write(ml.to_markdown(index=False))
+              f.write("\n")
+          EOF
+
+      - name: Commit Isolated Mega-Ablation Artifacts
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f artifacts/v5_1_jensen/
+          if ! git diff --cached --quiet; then
+            git commit -m "Add V5.1 Jensen + VIX all-in-one mega-ablation and ML 2026 audit"
+            git pull --rebase --autostash -X theirs origin main
+            git push origin main
+          fi
