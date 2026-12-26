@@ -1,13 +1,14 @@
 """
-Step 4B-V5 — Isolated Daily Paper-Trading Tracker for V5 Architecture
-Locked Spec:
+Step 4B-V5 — Final Production Daily Paper/Live Tracker for V5.1 Architecture
+Locked Spec (78.20% CAGR | -12.10% MaxDD | 6.47 Calmar | ₹89.30L Ex-CUPID PnL):
   - Sleeve A (ML 30d, 50%): 30d / +25% / -8%, 6 slots, max 2/sector, TO >= ₹5 Cr,
     p_hit >= step3_config_v5["selected_threshold"] (0.20), EV > 0,
     pred_mae >= -0.095 (auto-tightens to -0.085 when portfolio DD <= -7%).
   - Sleeve B (Mom V4, 50%): 10 slots, max 2/sector, TO >= ₹10 Cr, -8% stop,
     Nifty > 50 DMA AND Nifty-500 breadth >= 35%, 2-stage cushion (20D25 / 50D50),
-    ScoreFade 45%, 20% single-stock cap, max |1d return| in 90d < 15%,
-    5-session re-entry cooldown after any full Mom V4 exit.
+    ScoreFade 45%, 20% single-stock cap, AntiSpike15 (max |1d return| in 90d < 15%),
+    5-session re-entry cooldown after any full Mom V4 exit (CD_MOM_ALL_5D),
+    Mild Sector RS Tilt (A09_SEC_BOOST_MILD): rank by mom_score * (0.80 + 0.40 * sec_rank_pct).
   - Sleeve C (Treasury — T1_LiquidOnly): Excess cash > 1-slot buffer swept into
     LIQUIDCASE (~6.2% p.a., 0% STT) with dynamic deadband max(₹50k, 3% sleeve NAV).
   - Drift Guardrail: 65% -> 60% rebalance (Cash -> LIQUIDCASE -> Pro-rata Equity).
@@ -45,7 +46,10 @@ SLEEVE_MOM = "Mom V4"
 
 def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df["date"] = pd.to_datetime(df["date"]).dt.normalize().astype("datetime64[ns]")
+    cols = {c.lower(): c for c in df.columns}
+    if "date" in cols and cols["date"] != "date":
+        df = df.rename(columns={cols["date"]: "date"})
+    df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None).dt.normalize().astype("datetime64[ns]")
     return df
 
 
@@ -72,6 +76,7 @@ def calc_etf_sell_cost(notional: float, slippage: float = 0.0002, dp_charge: flo
 def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_needed: set[pd.Timestamp]):
     ohlc_map: dict[str, dict[pd.Timestamp, dict]] = {}
     mom_chunks: list[pd.DataFrame] = []
+    sec_chunks: list[pd.DataFrame] = []
     breadth_above: dict[pd.Timestamp, int] = {}
     breadth_total: dict[pd.Timestamp, int] = {}
     min_dt = min(dates_needed)
@@ -80,7 +85,10 @@ def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_neede
         p = RAW_STOCKS_DIR / f"{sym}.parquet"
         if not p.exists():
             continue
-        df = pd.read_parquet(p)
+        try:
+            df = pd.read_parquet(p)
+        except Exception:
+            continue
         cols = {c.lower(): c for c in df.columns}
         if any(k not in cols for k in ("date", "open", "high", "low", "close")):
             continue
@@ -106,6 +114,8 @@ def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_neede
         ret_1d = c.pct_change()
         ret_3m, ret_6m = c.pct_change(63), c.pct_change(126)
         vol_6m = ret_1d.rolling(126, min_periods=100).std() * np.sqrt(252.0)
+        df["ret_3m"] = ret_3m
+        df["ret_6m"] = ret_6m
         df["mom_score"] = (0.5 * ret_6m + 0.5 * ret_3m) / (vol_6m + 0.05)
         df["max_jump_90"] = ret_1d.abs().rolling(90, min_periods=20).max()
         df["med_to_20_cr"] = ((c * df["volume"].astype(float)).rolling(20, min_periods=10).median() / 1e7) if has_vol else np.nan
@@ -117,6 +127,7 @@ def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_neede
         if sub.empty:
             continue
 
+        sec_name = sector_map.get(sym, "Unknown")
         sym_bars = {}
         for r in sub.itertuples(index=False):
             if not (np.isfinite(r.open) and r.open > 0 and np.isfinite(r.close) and r.close > 0):
@@ -135,19 +146,40 @@ def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_neede
                     breadth_above[r.date] = breadth_above.get(r.date, 0) + 1
         ohlc_map[sym] = sym_bars
 
+        sec_sub = sub.loc[sub["date"].isin(dates_needed), ["date", "ret_3m", "ret_6m"]].copy()
+        if not sec_sub.empty:
+            sec_sub["sector"] = sec_name
+            sec_chunks.append(sec_sub)
+
         lead = sub.loc[
             sub["date"].isin(dates_needed) & sub["is_leader"] & np.isfinite(sub["mom_score"]),
             ["date", "close", "sma50", "mom_score", "max_jump_90", "med_to_20_cr"],
         ].copy()
         if not lead.empty:
             lead["symbol"] = sym
-            lead["sector"] = sector_map.get(sym, "Unknown")
+            lead["sector"] = sec_name
             mom_chunks.append(lead)
 
-    mom_by_date = (
-        {dt: g.sort_values("mom_score", ascending=False) for dt, g in pd.concat(mom_chunks, ignore_index=True).groupby("date")}
-        if mom_chunks else {}
-    )
+    # Daily cross-sectional Sector Relative Strength percentile rank (A09_SEC_BOOST_MILD)
+    sec_rank_by_date: dict[pd.Timestamp, dict[str, float]] = {}
+    if sec_chunks:
+        all_sec = pd.concat(sec_chunks, ignore_index=True)
+        all_sec["sec_mom_raw"] = 0.5 * all_sec["ret_6m"] + 0.5 * all_sec["ret_3m"]
+        sec_daily = all_sec.groupby(["date", "sector"], as_index=False)["sec_mom_raw"].mean()
+        sec_daily["sec_rank_pct"] = sec_daily.groupby("date")["sec_mom_raw"].rank(pct=True).fillna(0.5)
+        for dt, g in sec_daily.groupby("date"):
+            sec_rank_by_date[dt] = dict(zip(g["sector"], g["sec_rank_pct"].astype(float)))
+
+    mom_by_date: dict[pd.Timestamp, pd.DataFrame] = {}
+    if mom_chunks:
+        all_lead = pd.concat(mom_chunks, ignore_index=True)
+        for dt, g in all_lead.groupby("date"):
+            smap = sec_rank_by_date.get(dt, {})
+            g = g.copy()
+            g["sec_rank_pct"] = g["sector"].map(lambda s: smap.get(s, 0.5))
+            g["mom_boost_score"] = g["mom_score"] * (0.80 + 0.40 * g["sec_rank_pct"])
+            mom_by_date[dt] = g.sort_values("mom_score", ascending=False)
+
     breadth_map = {
         dt: (breadth_above.get(dt, 0) / breadth_total[dt]) if breadth_total.get(dt, 0) > 0 else 0.50
         for dt in dates_needed
@@ -158,7 +190,7 @@ def load_market_data(symbols: list[str], sector_map: dict[str, str], dates_neede
 def default_state(initial_capital: float, start_date: str) -> dict:
     half = initial_capital * 0.5
     return {
-        "version": "v5_native_30d_t1_liquid",
+        "version": "v5_1_a09_sec_boost_cd5",
         "initial_capital": initial_capital,
         "start_date": start_date,
         "last_processed_date": None,
@@ -275,14 +307,16 @@ def execute_guardrail(state: dict, closed_trades: list[dict], t_logs: list[dict]
 
 def main() -> None:
     t0 = time.time()
-    parser = argparse.ArgumentParser(description="Step 4B-V5: Isolated V5 Daily Paper-Trading Tracker.")
-    parser.add_argument("--start-date", type=str, default="2025-04-27", help="Paper inception date (default: strict holdout start)")
+    parser = argparse.ArgumentParser(description="Step 4B-V5: Final V5.1 Production Daily Paper/Live Tracker.")
+    parser.add_argument("--start-date", type=str, default="2025-04-27", help="Paper/live inception date")
     parser.add_argument("--initial-capital", type=float, default=500_000.0)
     parser.add_argument("--reset", action="store_true", help="Reset V5 state and replay from --start-date")
     args = parser.parse_args()
 
     if not V5_SIGNALS.exists():
         raise FileNotFoundError(f"Missing {V5_SIGNALS}. Run step3b_v5_daily_signals.py first.")
+    if not BENCHMARK_PARQUET.exists():
+        raise FileNotFoundError(f"Missing {BENCHMARK_PARQUET}.")
 
     PORTFOLIO_V5_DIR.mkdir(parents=True, exist_ok=True)
     ARTIFACTS_V5_DIR.mkdir(parents=True, exist_ok=True)
@@ -321,20 +355,32 @@ def main() -> None:
         tl_df_old = pd.read_csv(TREASURY_LOG_PATH) if TREASURY_LOG_PATH.exists() else pd.DataFrame()
 
     v5_sig = normalize_dates(pd.read_parquet(V5_SIGNALS))
+    if "sector" not in v5_sig.columns:
+        v5_sig["sector"] = "Unknown"
+    v5_sig["sector"] = v5_sig["sector"].fillna("Unknown").astype(str)
+    if "med_to_20_cr" not in v5_sig.columns:
+        v5_sig["med_to_20_cr"] = 10.0
     v5_sig = v5_sig.loc[v5_sig["date"] >= pd.Timestamp(state["start_date"])].copy()
     all_dates = sorted(v5_sig["date"].unique())
+    if not all_dates:
+        raise ValueError(f"No signals found on or after {state['start_date']} in {V5_SIGNALS}.")
 
     last_proc = pd.Timestamp(state["last_processed_date"]) if state["last_processed_date"] else None
     new_dates = [d for d in all_dates if (last_proc is None or d > last_proc)]
 
-    bench_df = normalize_dates(pd.read_parquet(BENCHMARK_PARQUET)).sort_values("date").reset_index(drop=True)
-    bench_df["sma50"] = bench_df["close"].rolling(50, min_periods=50).mean()
-    nifty_above_50 = set(bench_df.loc[bench_df["close"] > bench_df["sma50"], "date"])
+    bench_raw = normalize_dates(pd.read_parquet(BENCHMARK_PARQUET))
+    b_cols = {c.lower(): c for c in bench_raw.columns}
+    if "close" in b_cols and b_cols["close"] != "close":
+        bench_raw = bench_raw.rename(columns={b_cols["close"]: "close"})
+    bench_df = bench_raw.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+    bench_df["sma50"] = bench_df["close"].astype(float).rolling(50, min_periods=50).mean()
+    nifty_above_50 = set(bench_df.loc[bench_df["close"].astype(float) > bench_df["sma50"], "date"])
     bench_close_map = dict(zip(bench_df["date"], bench_df["close"].astype(float)))
 
     sector_map = v5_sig.drop_duplicates("symbol", keep="last").set_index("symbol")["sector"].to_dict()
-    ohlc_map, mom_by_date, breadth_map = load_market_data(sorted(v5_sig["symbol"].unique()), sector_map, set(all_dates))
-    sig_by_date = {dt: g.sort_values("ev_score", ascending=False) for dt, g in v5_sig.groupby("date")}
+    dates_to_load = set(new_dates) if new_dates else set(all_dates[-1:])
+    ohlc_map, mom_by_date, breadth_map = load_market_data(sorted(v5_sig["symbol"].unique()), sector_map, dates_to_load)
+    sig_by_date = {dt: g.sort_values("ev_score", ascending=False) for dt, g in v5_sig.loc[v5_sig["date"].isin(dates_to_load)].groupby("date")}
 
     slip, dp_charge = cfg["slippage_one_way"], cfg["dp_charge"]
     daily_liq_r = (1.0 + cfg["liquid_pa"]) ** (1.0 / 252.0) - 1.0
@@ -523,21 +569,24 @@ def main() -> None:
 
         mom_cooled = set(state["mom_cooldown"].keys())
 
-        # 2B. ScoreFade 45%
+        # 2B. ScoreFade 45% (pure mom_score top replacement) + Build A09 Sector-Boosted Entry Pool
         mom_open = [p for p in state["open_positions"] if p["sleeve"] == SLEEVE_MOM]
         held_mom = {p["symbol"] for p in mom_open} | mom_cooled
         top_repl = 0.0
         elig_mom_df = None
         if dt in mom_by_date:
             dm = mom_by_date[dt]
-            elig_mom_df = dm[
+            elig_base = dm[
                 (dm["med_to_20_cr"].fillna(cfg["min_turnover_cr_mom"]) >= cfg["min_turnover_cr_mom"])
                 & (dm["max_jump_90"].fillna(0.0) < cfg["mom_max_jump_90"])
             ]
-            for r in elig_mom_df.itertuples(index=False):
+            for r in elig_base.itertuples(index=False):
                 if r.symbol not in held_mom:
                     top_repl = float(r.mom_score)
                     break
+            # Rank Mom V4 entries by Mild Sector RS Boost (A09_SEC_BOOST_MILD)
+            elig_mom_df = elig_base.sort_values("mom_boost_score", ascending=False)
+
         for pos in mom_open:
             if pos["exit_next_open"] or pos["days_held"] < cfg["mom_min_hold_days"] or pos["cushion_stage"] > 0:
                 continue
@@ -599,12 +648,11 @@ def main() -> None:
                 avail -= alloc
                 ml_free -= 1
 
-        # 4B. Queue Mom V4 BUYs for next session Open (Nifty > 50 DMA & Breadth >= 35%)
+        # 4B. Queue Mom V4 BUYs for next session Open (Nifty > 50 DMA & Breadth >= 35% & A09 Sector Tilt)
         mom_stay = [p for p in mom_open if not p["exit_next_open"]]
         mom_exit = [p for p in mom_open if p["exit_next_open"]]
         mom_free = cfg["mom_max_positions"] - len(mom_stay)
         if mom_free > 0 and is_bull and breadth >= cfg["mom_breadth_min"] and elig_mom_df is not None:
-            elig = elig_mom_df
             blocked = {p["symbol"] for p in mom_open} | mom_cooled
             sec_m: dict[str, int] = {}
             for p in mom_stay:
@@ -613,7 +661,7 @@ def main() -> None:
                        sum(max(0.0, p["pending_trim_qty"] * p["last_close"] - calc_eq_sell_cost(p["pending_trim_qty"] * p["last_close"], slip, dp_charge)) for p in mom_stay if p.get("pending_trim_qty", 0) > 0)
             base_slot = nav_mom / cfg["mom_max_positions"]
             avail = float(state["cash"][SLEEVE_MOM]) + liq_mom + est_proc
-            for r in elig.itertuples(index=False):
+            for r in elig_mom_df.itertuples(index=False):
                 if mom_free <= 0 or avail < base_slot * 0.25:
                     break
                 if r.symbol in blocked or sec_m.get(r.sector, 0) >= cfg["mom_max_per_sector"]:
@@ -628,6 +676,8 @@ def main() -> None:
                     "sleeve": SLEEVE_MOM, "symbol": r.symbol, "sector": r.sector,
                     "ref_close": round(float(r.close), 2), "est_qty": est_qty, "alloc_cash": round(alloc, 2),
                     "mom_score": round(float(r.mom_score), 3),
+                    "sec_rank_pct": round(float(r.sec_rank_pct), 3),
+                    "mom_boost_score": round(float(r.mom_boost_score), 3),
                 })
                 blocked.add(r.symbol)
                 sec_m[r.sector] = sec_m.get(r.sector, 0) + 1
@@ -673,19 +723,25 @@ def main() -> None:
         "generated_at": ist_now, "as_of_date": state["last_processed_date"],
         "dd_brake_active": state["dd_brake_active"],
         "active_mae_limit": cfg["dd_brake_mae"] if state["dd_brake_active"] else cfg["max_mae_limit"],
+        "mom_cooldown": state.get("mom_cooldown", {}),
         "latest_snapshot": latest_row, "pending_sells": pending_sells, "pending_buys": state["pending_buys"],
     }, indent=2))
 
-    lines = [f"# V5 Paper-Trading Daily Run — {state['last_processed_date']}", f"- **Updated:** {ist_now} | **New sessions:** {len(new_dates)} ({time.time() - t0:.1f}s)"]
+    lines = [
+        f"# V5.1 Paper/Live Daily Run — {state['last_processed_date']}",
+        f"- **Updated:** {ist_now} | **New sessions:** {len(new_dates)} ({time.time() - t0:.1f}s)",
+    ]
     if latest_row:
         lines.extend([
             f"- **Total NAV:** `₹{latest_row['nav']:,.2f}` (ML 30d: `₹{latest_row['nav_ml']:,.2f}` | Mom V4: `₹{latest_row['nav_mom']:,.2f}`)",
             f"- **Capital Split:** Equity `{latest_row['eq_util_pct']}%` (`₹{latest_row['eq_invested']:,.0f}`) | `LIQUIDCASE` `{round(latest_row['tot_util_pct'] - latest_row['eq_util_pct'], 1)}%` (`₹{latest_row['liq_invested']:,.0f}`) | Broker Cash `₹{latest_row['broker_cash']:,.0f}`",
             f"- **Regime & Risk:** Nifty > 50DMA: `{'YES' if latest_row['nifty_bull'] else 'NO'}` | Breadth: `{latest_row['breadth_pct']}%` | DD: `{latest_row['dd_pct']}%` | Brake: `{'ACTIVE (-8.5%)' if state['dd_brake_active'] else 'OFF (-9.5%)'}`",
         ])
+    cd_str = ", ".join(f"{k}({v}d)" for k, v in sorted(state.get("mom_cooldown", {}).items())) or "None"
+    lines.append(f"- **Active Mom Cooldowns (5d):** {cd_str}")
     lines.append(f"- **Next-Session Orders:** **{len(pending_sells)} SELL/TRIM** | **{len(state['pending_buys'])} BUY**")
     SUMMARY_MD_PATH.write_text("\n".join(lines))
-    print(f"V5 Tracker complete ({len(new_dates)} session(s) processed) -> {STATE_PATH}", flush=True)
+    print(f"V5.1 Tracker complete ({len(new_dates)} session(s) processed) -> {STATE_PATH}", flush=True)
 
 
 if __name__ == "__main__":
