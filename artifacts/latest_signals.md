@@ -1,4 +1,4 @@
-# Nifty 100 Daily Signals (Final Step 3) — 2026-12-24
+# Nifty 100 Daily Signals (Final Step 3) — 2026-12-28
 - **Entry Rule:** Execute at next session Open (`t+1`) | **Target:** `+20%` | **Stop:** `-8%` | **Max Hold:** 22 sessions
 - **Frozen Gate:** `p_hit >= 0.22`, `EV > 0`, `pred_mae >= -9.5%`, `20d Med Turnover >= ₹5.0 Cr`
 - **Qualified BUY Signals Today:** **0**
@@ -9,21 +9,21 @@ _No stocks cleared the frozen probability & risk gate today — stay in cash / l
 ## Near-Miss Watchlist (Within 5% of Gate)
 | Rank | Symbol | Sector | Ref Close (₹) | `p_hit` | Pred MAE | Net EV |
 |---:|---|---|---:|---:|---:|---:|
-| 1 | STLTECH | Telecommunication | 582.10 | 19.9% | -11.7% | 2.37% |
-| 2 | HEGAM | Capital Goods | 328.75 | 18.9% | -12.1% | 2.17% |
-| 3 | HEGRAPHITE | Capital Goods | 570.65 | 18.5% | -9.2% | 2.07% |
-| 4 | HFCL | Telecommunication | 175.56 | 17.4% | -10.0% | 1.83% |
+| 1 | STLTECH | Telecommunication | 590.05 | 19.4% | -11.8% | 2.27% |
+| 2 | HEGRAPHITE | Capital Goods | 587.40 | 19.1% | -8.9% | 2.20% |
+| 3 | HEGAM | Capital Goods | 340.40 | 18.5% | -12.0% | 2.07% |
+| 4 | HFCL | Telecommunication | 174.99 | 17.6% | -10.0% | 1.87% |
 
 ## Top 10 Ranked Universe Overview
 | Rank | Symbol | Action | Ref Close (₹) | `p_hit` | Pred MAE | Net EV | 20d Med TO (₹ Cr) |
 |---:|---|---|---:|---:|---:|---:|---:|
-| 1 | STLTECH | WATCH | 582.10 | 19.9% | -11.7% | 2.37% | 116.7 |
-| 2 | HEGAM | WATCH | 328.75 | 18.9% | -12.1% | 2.17% | 112.6 |
-| 3 | HEGRAPHITE | WATCH | 570.65 | 18.5% | -9.2% | 2.07% | 48.2 |
-| 4 | HFCL | WATCH | 175.56 | 17.4% | -10.0% | 1.83% | 182.5 |
-| 5 | VISL | WATCH | 20.81 | 16.9% | -10.8% | 1.73% | 18.7 |
-| 6 | VOGL | WATCH | 23.57 | 16.3% | -11.8% | 1.60% | 24.7 |
-| 7 | MTARTECH | WATCH | 7365.00 | 16.1% | -9.7% | 1.55% | 181.1 |
-| 8 | BBOX | WATCH | 1042.05 | 16.1% | -10.7% | 1.55% | 155.8 |
-| 9 | BOSCHLTD | WATCH | 2915.00 | 15.9% | -12.0% | 1.52% | 324.3 |
-| 10 | THANGAMAYL | WATCH | 3427.70 | 15.5% | -9.7% | 1.44% | 20.2 |
+| 1 | STLTECH | WATCH | 590.05 | 19.4% | -11.8% | 2.27% | 110.2 |
+| 2 | HEGRAPHITE | WATCH | 587.40 | 19.1% | -8.9% | 2.20% | 38.2 |
+| 3 | HEGAM | WATCH | 340.40 | 18.5% | -12.0% | 2.07% | 112.6 |
+| 4 | HFCL | WATCH | 174.99 | 17.6% | -10.0% | 1.87% | 167.5 |
+| 5 | VOGL | WATCH | 23.15 | 16.4% | -12.0% | 1.62% | 24.7 |
+| 6 | BOSCHLTD | WATCH | 2765.00 | 16.3% | -12.7% | 1.60% | 360.5 |
+| 7 | VISL | WATCH | 20.88 | 16.2% | -11.4% | 1.58% | 19.3 |
+| 8 | AFCONS | WATCH | 183.57 | 16.0% | -10.4% | 1.53% | 26.3 |
+| 9 | TTML | WATCH | 28.22 | 15.9% | -9.1% | 1.51% | 10.8 |
+| 10 | MTARTECH | WATCH | 7264.00 | 15.9% | -9.5% | 1.51% | 181.1 |
