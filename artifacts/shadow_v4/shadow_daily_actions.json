@@ -1,28 +1,27 @@
 {
-  "as_of_date": "2026-12-28",
+  "as_of_date": "2026-12-29",
   "strategy": "dual_sleeve_50_50_v4_2stg_cap20_shadow",
-  "pending_sells_next_open": [],
+  "pending_sells_next_open": [
+    {
+      "sleeve": "Mom V4",
+      "symbol": "PVRINOX",
+      "qty": 2,
+      "reason": "sma50_v4_exit",
+      "last_close": 1577.5,
+      "cushion_stage": 0
+    }
+  ],
   "pending_cap_trims_next_open": [],
   "pending_buys_next_open": [
     {
       "sleeve": "Mom V4",
-      "symbol": "CYIENT",
-      "sector": "Information Technology",
-      "signal_date": "2026-12-28",
-      "ref_close": 1400.1,
-      "est_qty": 3,
-      "alloc_cash": 4887.92,
-      "score": 1.0
-    },
-    {
-      "sleeve": "Mom V4",
-      "symbol": "KALYANKJIL",
-      "sector": "Consumer Durables",
-      "signal_date": "2026-12-28",
-      "ref_close": 713.9,
-      "est_qty": 6,
-      "alloc_cash": 4887.92,
-      "score": 0.97
+      "symbol": "AETHER",
+      "sector": "Chemicals",
+      "signal_date": "2026-12-29",
+      "ref_close": 2097.0,
+      "est_qty": 2,
+      "alloc_cash": 4904.93,
+      "score": 0.94
     }
   ]
 }
