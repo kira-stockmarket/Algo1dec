@@ -1,26 +1,29 @@
 {
-  "generated_at": "2026-12-30 00:30 IST",
-  "as_of_date": "2026-12-24",
+  "generated_at": "2026-12-30 16:14 IST",
+  "as_of_date": "2026-12-28",
   "dd_brake_active": false,
   "active_mae_limit": -0.095,
   "mom_cooldown": {
-    "INDHOTEL": 5
+    "WELSPUNLIV": 2,
+    "PNB": 3,
+    "CUPID": 3,
+    "INDHOTEL": 4
   },
   "latest_snapshot": {
-    "date": "2026-12-24",
-    "nav": 174009.06,
-    "nav_ml": 69510.99,
-    "nav_mom": 104498.07,
-    "eq_invested": 113218.65,
-    "liq_invested": 58129.77,
-    "broker_cash": 2660.64,
-    "eq_util_pct": 65.1,
-    "tot_util_pct": 98.5,
-    "dd_pct": -2.42,
+    "date": "2026-12-28",
+    "nav": 98230.21,
+    "nav_ml": 49721.96,
+    "nav_mom": 48508.25,
+    "eq_invested": 50283.7,
+    "liq_invested": 0.0,
+    "broker_cash": 47946.51,
+    "eq_util_pct": 51.2,
+    "tot_util_pct": 51.2,
+    "dd_pct": -2.59,
     "dd_brake": 0,
-    "nifty_close": 25280.4,
+    "nifty_close": 25390.65,
     "nifty_bull": 1,
-    "breadth_pct": 42.1
+    "breadth_pct": 43.9
   },
   "pending_sells": [],
   "pending_buys": []
