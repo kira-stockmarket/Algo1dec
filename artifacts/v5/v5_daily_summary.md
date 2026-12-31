@@ -1,7 +1,7 @@
-# V5.1 Paper/Live Daily Run — 2026-12-28
-- **Updated:** 2026-12-31 00:09 IST | **New sessions:** 0 (3.6s)
-- **Total NAV:** `₹98,230.21` (ML 30d: `₹49,721.96` | Mom V4: `₹48,508.25`)
-- **Capital Split:** Equity `51.2%` (`₹50,284`) | `LIQUIDCASE` `0.0%` (`₹0`) | Broker Cash `₹47,947`
-- **Regime & Risk:** Nifty > 50DMA: `YES` | Breadth: `43.9%` | DD: `-2.59%` | Brake: `OFF (-9.5%)`
-- **Active Mom Cooldowns (5d):** CUPID(3d), INDHOTEL(4d), PNB(3d), WELSPUNLIV(2d)
-- **Next-Session Orders:** **0 SELL/TRIM** | **0 BUY**
+# V5.1 Paper/Live Daily Run — 2026-12-29
+- **Updated:** 2026-12-31 17:01 IST | **New sessions:** 1 (4.8s)
+- **Total NAV:** `₹98,179.11` (ML 30d: `₹49,692.56` | Mom V4: `₹48,486.55`)
+- **Capital Split:** Equity `51.2%` (`₹50,233`) | `LIQUIDCASE` `0.0%` (`₹0`) | Broker Cash `₹47,947`
+- **Regime & Risk:** Nifty > 50DMA: `YES` | Breadth: `41.9%` | DD: `-2.64%` | Brake: `OFF (-9.5%)`
+- **Active Mom Cooldowns (5d):** CUPID(2d), INDHOTEL(3d), PNB(2d), WELSPUNLIV(1d)
+- **Next-Session Orders:** **1 SELL/TRIM** | **1 BUY**
