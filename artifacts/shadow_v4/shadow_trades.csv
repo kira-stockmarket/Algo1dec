@@ -7,3 +7,6 @@ trade_id,sleeve,symbol,sector,entry_date,exit_date,qty,entry_px,exit_px,days_hel
 19,Mom V4,CYIENT,Information Technology,2026-12-24,2026-12-28,3,1522.0,1400.24,2,0,stop,38.9,-404.18,-8.83
 4,Mom V4,PVRINOX,Media Entertainment & Publication,2026-12-04,2026-12-30,2,1680.0,1577.5,18,0,sma50_v4_exit,32.99,-237.99,-7.06
 15,ML 22d,AFCONS,Construction,2026-12-23,2026-12-30,43,190.36,175.13,5,0,stop,57.1,-711.99,-8.67
+12,ML 22d,INOXWIND,Capital Goods,2026-12-23,2026-12-31,168,49.5,45.54,6,0,stop,57.75,-723.03,-8.67
+16,ML 22d,VISL,Metals & Mining,2026-12-23,2026-12-31,389,21.38,19.65,6,0,stop_gap,57.74,-730.71,-8.76
+17,ML 22d,TTML,Telecommunication,2026-12-23,2026-12-31,284,29.26,26.92,6,0,stop,57.72,-722.28,-8.67
